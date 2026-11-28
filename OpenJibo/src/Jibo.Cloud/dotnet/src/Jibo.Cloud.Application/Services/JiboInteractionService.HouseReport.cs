@@ -20,10 +20,15 @@ public sealed partial class JiboInteractionService
 
     private static readonly Regex HouseReportPattern = new(
         @"\b(house|home)\s+(report|status|update)\b|" +
-        @"\bhow('?s|\s+is)\s+(the\s+)?(house|home)\b|" +
+        @"\bhow([’']?s|\s+is)\s+(the\s+)?(house|home)\b|" +
         @"\b(which|what)\s+lights\s+(are\s+)?on\b|" +
         @"\bare\s+(any|the)\s+lights\s+(still\s+)?on\b|" +
-        @"\blights?\s+report\b",
+        @"\blights?\s+report\b|" +
+        // Indoor temperature goes to the house report, not the weather.
+        @"\b(temperature|temp|tempature)\s+(inside|indoors|in\s+the\s+(house|home))\b|" +
+        @"\b(inside|indoor)\s+(temperature|temp|tempature)\b|" +
+        @"\b(how|what)\b.*\b(inside|indoors)\s*(the\s+(house|home))?\s*[?.!]*$|" +
+        @"\b(how|what)\b.*\binside\s+the\s+(house|home)\b",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     internal static bool IsHouseReportRequest(string lowered) =>
@@ -37,6 +42,11 @@ public sealed partial class JiboInteractionService
             url.Equals("off", StringComparison.OrdinalIgnoreCase)) return null;
         return Uri.TryCreate(url + "/", UriKind.Absolute, out var uri) ? (uri, token) : null;
     }
+
+    /// <summary>OPENJIBO_HA_INSIDE_SENSORS: comma-separated entity ids to average for the inside temperature.</summary>
+    internal static IReadOnlyList<string> HomeAssistantInsideSensors() =>
+        (Environment.GetEnvironmentVariable("OPENJIBO_HA_INSIDE_SENSORS") ?? "")
+            .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 
     private static bool IsHouseReportConfigured() => HomeAssistantReadConfig() is not null;
 
@@ -84,10 +94,12 @@ public sealed partial class JiboInteractionService
                 var json = await response.Content.ReadAsStringAsync(timeout.Token);
                 (IReadOnlyList<string> On, int Total) lights;
                 HouseTemperature temperature;
+                IReadOnlyList<HouseWarning> warnings;
                 try
                 {
                     lights = ReadLights(json);
-                    temperature = ReadTemperature(json);
+                    temperature = ReadTemperature(json, HomeAssistantInsideSensors());
+                    warnings = ReadHouseWarnings(json, HouseWarningLimits());
                 }
                 catch (Exception exception) when (exception is JsonException or InvalidOperationException)
                 {
@@ -99,8 +111,12 @@ public sealed partial class JiboInteractionService
 
                 logger?.LogInformation("House report: {On} of {Total} lights on; inside {Inside}, target {Target}.",
                     lights.On.Count, lights.Total, temperature.Inside, temperature.Target);
+                foreach (var warning in warnings)
+                    logger?.LogWarning("House report: {Name} is {Value} (limit {Limit}).", warning.Name, warning.Value, warning.Limit);
                 speech = AppendLine(BuildHouseReportSpeech(lights.On, lights.Total), BuildTemperatureSpeech(temperature), " ");
+                speech = PrependWarningSpeech(warnings, speech);
                 screen = AppendLine(BuildHouseReportScreen(lights.On, lights.Total), BuildTemperatureScreen(temperature), "\n");
+                screen = InsertWarningScreen(warnings, screen);
             }
         }
         catch (Exception exception) when (
@@ -166,18 +182,25 @@ public sealed partial class JiboInteractionService
     }
 
     /// <summary>
-    /// The first climate.* entity (by entity id) that reports values gives the inside and target temperature.
-    /// If no thermostat reports a current temperature, the inside temperature is the average of the
-    /// sensor.* entities whose device_class is "temperature".
+    /// The first climate.* entity (by entity id) that reports values gives the target temperature.
+    /// Inside temperature: when <paramref name="insideSensors"/> lists entity ids (OPENJIBO_HA_INSIDE_SENSORS),
+    /// it is the average of just those, falling back to the thermostat's reading if none of them reports a
+    /// number. Otherwise it is the thermostat's current_temperature, or else the average of every sensor.*
+    /// entity whose device_class is "temperature".
     /// </summary>
-    internal static HouseTemperature ReadTemperature(string statesJson)
+    internal static HouseTemperature ReadTemperature(string statesJson, IReadOnlyCollection<string>? insideSensors = null)
     {
+        var chosen = insideSensors is { Count: > 0 }
+            ? new HashSet<string>(insideSensors, StringComparer.OrdinalIgnoreCase)
+            : null;
         using var document = JsonDocument.Parse(statesJson);
         if (document.RootElement.ValueKind != JsonValueKind.Array) return default;
 
         var climates = new List<(string Id, double? Current, double? Target, double? Low, double? High)>();
         var sensors = new List<double>();
         string? sensorUnit = null;
+        var chosenReadings = new List<double>();
+        string? chosenUnit = null;
 
         foreach (var entity in document.RootElement.EnumerateArray())
         {
@@ -192,6 +215,21 @@ public sealed partial class JiboInteractionService
             if (state is "unavailable" or "unknown") continue;
             if (!entity.TryGetProperty("attributes", out var attributes) || attributes.ValueKind != JsonValueKind.Object)
                 continue;
+
+            if (chosen is not null && chosen.Contains(id))
+            {
+                if (double.TryParse(state, NumberStyles.Float, CultureInfo.InvariantCulture, out var chosenReading) &&
+                    double.IsFinite(chosenReading))
+                {
+                    chosenReadings.Add(chosenReading);
+                    if (chosenUnit is null &&
+                        attributes.TryGetProperty("unit_of_measurement", out var chosenUnitElement) &&
+                        chosenUnitElement.ValueKind == JsonValueKind.String)
+                        chosenUnit = chosenUnitElement.GetString();
+                }
+
+                if (!id.StartsWith("climate.", StringComparison.OrdinalIgnoreCase)) continue;
+            }
 
             if (id.StartsWith("climate.", StringComparison.OrdinalIgnoreCase))
             {
@@ -217,8 +255,20 @@ public sealed partial class JiboInteractionService
         }
 
         climates.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Id, b.Id));
-        double? inside = climates.FirstOrDefault(c => c.Current is not null).Current;
-        if (inside is null && sensors.Count > 0) inside = sensors.Average();
+        double? inside;
+        string? unitOut;
+        if (chosen is not null)
+        {
+            // Only the listed sensors: never mix in the rest (garage, server room, freezer...).
+            inside = chosenReadings.Count > 0 ? chosenReadings.Average() : climates.FirstOrDefault(c => c.Current is not null).Current;
+            unitOut = chosenReadings.Count > 0 ? chosenUnit : null;
+        }
+        else
+        {
+            inside = climates.FirstOrDefault(c => c.Current is not null).Current;
+            if (inside is null && sensors.Count > 0) inside = sensors.Average();
+            unitOut = sensorUnit;
+        }
         var thermostat = climates.FirstOrDefault(c => c.Target is not null || c.Low is not null || c.High is not null);
         var target = thermostat.Target;
         var (targetLow, targetHigh) = target is null ? (thermostat.Low, thermostat.High) : (null, null);
@@ -229,7 +279,7 @@ public sealed partial class JiboInteractionService
             (targetLow, targetHigh) = (null, null);
         }
 
-        return new HouseTemperature(inside, target, targetLow, targetHigh, sensorUnit);
+        return new HouseTemperature(inside, target, targetLow, targetHigh, unitOut);
     }
 
     private static double? ReadNumber(JsonElement attributes, string name) =>
@@ -269,6 +319,91 @@ public sealed partial class JiboInteractionService
         else if (temperature is { TargetLow: { } low, TargetHigh: { } high })
             lines.Add($"Thermostat: {ScreenDegrees(low, temperature.Unit)}–{ScreenDegrees(high, temperature.Unit)}");
         return string.Join("\n", lines);
+    }
+
+    internal const string ServerRoomSensor = "sensor.server_room_temperature";
+    internal const string GarageFreezerSensor = "sensor.garaz_garaz_freezer_temperature";
+    internal const double DefaultServerRoomMax = 30;
+    internal const double DefaultFreezerMax = -10;
+
+    /// <summary>A watched temperature sensor, the name Jibo says for it, and the highest temperature that is still fine.</summary>
+    internal readonly record struct HouseWarningLimit(string EntityId, string Name, double Max);
+
+    internal readonly record struct HouseWarning(string Name, double Value, double Limit, string? Unit);
+
+    /// <summary>Server room (OPENJIBO_HA_SERVER_ROOM_MAX, default 30) and garage freezer (OPENJIBO_HA_FREEZER_MAX, default -10).</summary>
+    internal static IReadOnlyList<HouseWarningLimit> HouseWarningLimits() =>
+    [
+        new(ServerRoomSensor, "the server room", ReadLimit("OPENJIBO_HA_SERVER_ROOM_MAX", DefaultServerRoomMax)),
+        new(GarageFreezerSensor, "the garage freezer", ReadLimit("OPENJIBO_HA_FREEZER_MAX", DefaultFreezerMax)),
+    ];
+
+    private static double ReadLimit(string variable, double fallback) =>
+        double.TryParse(Environment.GetEnvironmentVariable(variable)?.Trim(), NumberStyles.Float,
+            CultureInfo.InvariantCulture, out var value) && double.IsFinite(value)
+            ? value
+            : fallback;
+
+    /// <summary>The watched sensors that are above their limit, in the order of <paramref name="limits"/>. Unavailable sensors are skipped.</summary>
+    internal static IReadOnlyList<HouseWarning> ReadHouseWarnings(string statesJson, IReadOnlyList<HouseWarningLimit> limits)
+    {
+        var warnings = new List<HouseWarning>();
+        using var document = JsonDocument.Parse(statesJson);
+        if (document.RootElement.ValueKind != JsonValueKind.Array) return warnings;
+
+        var readings = new Dictionary<string, (double Value, string? Unit)>(StringComparer.OrdinalIgnoreCase);
+        foreach (var entity in document.RootElement.EnumerateArray())
+        {
+            if (entity.ValueKind != JsonValueKind.Object ||
+                !entity.TryGetProperty("entity_id", out var idElement) || idElement.ValueKind != JsonValueKind.String ||
+                !entity.TryGetProperty("state", out var stateElement) || stateElement.ValueKind != JsonValueKind.String ||
+                !double.TryParse(stateElement.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var value) ||
+                !double.IsFinite(value))
+                continue;
+            var unit = entity.TryGetProperty("attributes", out var attributes) && attributes.ValueKind == JsonValueKind.Object &&
+                       attributes.TryGetProperty("unit_of_measurement", out var unitElement) && unitElement.ValueKind == JsonValueKind.String
+                ? unitElement.GetString()
+                : null;
+            readings[idElement.GetString()!] = (value, unit);
+        }
+
+        foreach (var limit in limits)
+        {
+            if (readings.TryGetValue(limit.EntityId, out var reading) && reading.Value > limit.Max)
+                warnings.Add(new HouseWarning(limit.Name, reading.Value, limit.Max, reading.Unit));
+        }
+
+        return warnings;
+    }
+
+    private static string SpokenDegrees(double value)
+    {
+        var rounded = Math.Round(value, 1, MidpointRounding.AwayFromZero);
+        var text = Math.Abs(rounded).ToString("0.#", CultureInfo.InvariantCulture);
+        return rounded < 0 ? "minus " + text : text;
+    }
+
+    /// <summary>"Warning, the server room is 31.2 degrees." sentences before the report.</summary>
+    internal static string PrependWarningSpeech(IReadOnlyList<HouseWarning> warnings, string speech)
+    {
+        if (warnings.Count == 0) return speech;
+        var sentences = warnings.Select(w => $"Warning, {w.Name} is {SpokenDegrees(w.Value)} degrees.");
+        return string.Join(" ", sentences) + " " + speech;
+    }
+
+    /// <summary>"! Server room: 31.2°C" lines right under the "House" title.</summary>
+    internal static string InsertWarningScreen(IReadOnlyList<HouseWarning> warnings, string screen)
+    {
+        if (warnings.Count == 0) return screen;
+        var lines = warnings.Select(w =>
+        {
+            var name = w.Name.StartsWith("the ", StringComparison.Ordinal) ? w.Name["the ".Length..] : w.Name;
+            return $"! {char.ToUpperInvariant(name[0])}{name[1..]}: {ScreenDegrees(w.Value, w.Unit)}";
+        });
+        var split = screen.IndexOf('\n');
+        return split < 0
+            ? screen + "\n" + string.Join("\n", lines)
+            : screen[..split] + "\n" + string.Join("\n", lines) + screen[split..];
     }
 
     private static string AppendLine(string text, string extra, string separator) =>

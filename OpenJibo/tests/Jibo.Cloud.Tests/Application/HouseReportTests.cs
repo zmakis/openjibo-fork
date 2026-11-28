@@ -10,6 +10,19 @@ public sealed class HouseReportTests
     [InlineData("how's the house", true)]
     [InlineData("which lights are on", true)]
     [InlineData("are any lights still on", true)]
+    [InlineData("home report", true)]
+    [InlineData("how's the home", true)]
+    [InlineData("how’s the house", true)]
+    [InlineData("hows the home", true)]
+    [InlineData("what's the temperature inside", true)]
+    [InlineData("what is the temperature inside the house", true)]
+    [InlineData("what's the inside temperature", true)]
+    [InlineData("how warm is it inside", true)]
+    [InlineData("how cold is it inside the house", true)]
+    [InlineData("what's it like inside the house", true)]
+    [InlineData("what's the weather", false)]
+    [InlineData("what's the temperature outside", false)]
+    [InlineData("the cat is inside the house", false)]
     [InlineData("turn on the kitchen lights", false)]
     [InlineData("turn the lights off", false)]
     public void IsHouseReportRequest_MatchesReportPhrases(string text, bool expected)
@@ -112,5 +125,95 @@ public sealed class HouseReportTests
         Assert.True(temperature.IsEmpty);
         Assert.Equal("", JiboInteractionService.BuildTemperatureSpeech(temperature));
         Assert.Equal("", JiboInteractionService.BuildTemperatureScreen(temperature));
+    }
+
+    private const string MixedSensorsJson = """
+    [
+      {"entity_id":"sensor.living_temp","state":"21.0","attributes":{"device_class":"temperature","unit_of_measurement":"°C"}},
+      {"entity_id":"sensor.kitchen_temp","state":"23.0","attributes":{"device_class":"temperature","unit_of_measurement":"°C"}},
+      {"entity_id":"sensor.server_room_temp","state":"29.8","attributes":{"device_class":"temperature","unit_of_measurement":"°C"}},
+      {"entity_id":"sensor.garage_freezer_temp","state":"-16.6","attributes":{"device_class":"temperature","unit_of_measurement":"°C"}},
+      {"entity_id":"sensor.hall_temp","state":"unavailable","attributes":{"device_class":"temperature"}}
+    ]
+    """;
+
+    [Fact]
+    public void ReadTemperature_UsesOnlyConfiguredInsideSensors()
+    {
+        var temperature = JiboInteractionService.ReadTemperature(
+            MixedSensorsJson, ["sensor.living_temp", "SENSOR.KITCHEN_TEMP", "sensor.hall_temp"]);
+
+        Assert.Equal(22, temperature.Inside);
+        Assert.Equal("°C", temperature.Unit);
+    }
+
+    [Fact]
+    public void ReadTemperature_EmptyInsideSensorListKeepsAveragingEverySensor()
+    {
+        var temperature = JiboInteractionService.ReadTemperature(MixedSensorsJson, []);
+
+        Assert.Equal((21.0 + 23.0 + 29.8 - 16.6) / 4, temperature.Inside!.Value, 6);
+    }
+
+    [Fact]
+    public void ReadTemperature_ConfiguredSensorsUnavailable_FallsBackToThermostatNotOtherSensors()
+    {
+        const string json = """
+        [
+          {"entity_id":"sensor.living_temp","state":"unavailable","attributes":{"device_class":"temperature"}},
+          {"entity_id":"sensor.server_room_temp","state":"29.8","attributes":{"device_class":"temperature"}},
+          {"entity_id":"climate.hall","state":"heat","attributes":{"current_temperature":20.5,"temperature":21}}
+        ]
+        """;
+
+        Assert.Equal(20.5, JiboInteractionService.ReadTemperature(json, ["sensor.living_temp"]).Inside);
+        Assert.Null(JiboInteractionService.ReadTemperature(MixedSensorsJson, ["sensor.hall_temp"]).Inside);
+    }
+
+    private static readonly JiboInteractionService.HouseWarningLimit[] Limits =
+    [
+        new(JiboInteractionService.ServerRoomSensor, "the server room", 30),
+        new(JiboInteractionService.GarageFreezerSensor, "the garage freezer", -10),
+    ];
+
+    private static string WarningJson(string serverRoom, string freezer) => $$$"""
+    [
+      {"entity_id":"sensor.server_room_temperature","state":"{{{serverRoom}}}","attributes":{"device_class":"temperature","unit_of_measurement":"°C"}},
+      {"entity_id":"sensor.garaz_garaz_freezer_temperature","state":"{{{freezer}}}","attributes":{"device_class":"temperature","unit_of_measurement":"°C"}}
+    ]
+    """;
+
+    [Fact]
+    public void Warnings_StartTheReportWhenServerRoomOrFreezerIsTooWarm()
+    {
+        var warnings = JiboInteractionService.ReadHouseWarnings(WarningJson("31.24", "-8.4"), Limits);
+
+        Assert.Equal(
+            "Warning, the server room is 31.2 degrees. Warning, the garage freezer is minus 8.4 degrees. All 3 lights in the house are off.",
+            JiboInteractionService.PrependWarningSpeech(warnings, "All 3 lights in the house are off."));
+        Assert.Equal(
+            "House\n! Server room: 31.2°C\n! Garage freezer: -8.4°C\nLights on: 0 / 3",
+            JiboInteractionService.InsertWarningScreen(warnings, "House\nLights on: 0 / 3"));
+    }
+
+    [Theory]
+    [InlineData("30", "-10")]          // exactly at the limit is fine
+    [InlineData("29.8", "-16.6")]
+    [InlineData("unavailable", "unknown")]
+    public void Warnings_AreSilentWhenWithinLimitsOrUnavailable(string serverRoom, string freezer)
+    {
+        var warnings = JiboInteractionService.ReadHouseWarnings(WarningJson(serverRoom, freezer), Limits);
+
+        Assert.Empty(warnings);
+        Assert.Equal("Report.", JiboInteractionService.PrependWarningSpeech(warnings, "Report."));
+    }
+
+    [Fact]
+    public void WarningLimits_DefaultTo30AndMinus10()
+    {
+        var limits = JiboInteractionService.HouseWarningLimits();
+
+        Assert.Contains(limits, l => l.EntityId == JiboInteractionService.ServerRoomSensor && l.Max == 30);
+        Assert.Contains(limits, l => l.EntityId == JiboInteractionService.GarageFreezerSensor && l.Max == -10);
     }
 }
