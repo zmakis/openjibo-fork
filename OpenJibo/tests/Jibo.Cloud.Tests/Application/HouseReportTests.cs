@@ -31,7 +31,7 @@ public sealed class HouseReportTests
     }
 
     [Fact]
-    public void ReadLights_CountsRealLightsAndSkipsGroupsAndUnavailable()
+    public void ReadLights_GroupStandsInForItsMembersAndUnavailableIsSkipped()
     {
         const string json = """
         [
@@ -46,8 +46,9 @@ public sealed class HouseReportTests
 
         var (on, total) = JiboInteractionService.ReadLights(json);
 
+        // "Downstairs" is a group of light.kitchen, so Kitchen is not listed on its own.
         Assert.Equal(3, total);
-        Assert.Equal(new[] { "Kitchen", "porch" }, on);
+        Assert.Equal(new[] { "Downstairs", "porch" }, on);
     }
 
     [Fact]
@@ -215,5 +216,111 @@ public sealed class HouseReportTests
 
         Assert.Contains(limits, l => l.EntityId == JiboInteractionService.ServerRoomSensor && l.Max == 30);
         Assert.Contains(limits, l => l.EntityId == JiboInteractionService.GarageFreezerSensor && l.Max == -10);
+    }
+
+    private const string HouseLightsJson = """
+    [
+      {"entity_id":"light.all","state":"on","attributes":{"friendly_name":"All lights","entity_id":["light.dining_b1","light.kitchen_strip","light.kitchen_table","light.hall_upper"]}},
+      {"entity_id":"light.kitchen","state":"on","attributes":{"friendly_name":"Kitchen","entity_id":["light.kitchen_strip","light.kitchen_table"]}},
+      {"entity_id":"light.kitchen_strip","state":"on","attributes":{"friendly_name":"Kitchen lightstrip"}},
+      {"entity_id":"light.kitchen_table","state":"off","attributes":{"friendly_name":"Kitchen table"}},
+      {"entity_id":"light.kitchen_strip_old","state":"on","attributes":{"friendly_name":"Kitchen lightstrip"}},
+      {"entity_id":"light.hall","state":"off","attributes":{"friendly_name":"Hall","entity_id":["light.hall_upper"]}},
+      {"entity_id":"light.hall_upper","state":"off","attributes":{"friendly_name":"Upper stairs"}},
+      {"entity_id":"light.dining_b1","state":"on","attributes":{"friendly_name":"Dinning cendelier b1"}},
+      {"entity_id":"light.dining_b2","state":"on","attributes":{"friendly_name":"Dinning cendelier b2"}},
+      {"entity_id":"light.dining_b3","state":"on","attributes":{"friendly_name":"Dinning cendlier b3"}},
+      {"entity_id":"light.dining_b4","state":"unavailable","attributes":{"friendly_name":"Dinning cendelier b4"}},
+      {"entity_id":"light.dining_b1_copy","state":"on","attributes":{"friendly_name":"Dinning  cendelier B1"}},
+      {"entity_id":"light.bathroom","state":"on","attributes":{"friendly_name":"Bathroom"}},
+      {"entity_id":"light.bathroom_copy","state":"off","attributes":{"friendly_name":"bathroom"}}
+    ]
+    """;
+
+    private static readonly Dictionary<string, string> HouseAreas = new()
+    {
+        ["light.kitchen"] = "Kitchen",
+        ["light.hall"] = "Hall",
+        ["light.dining_b1"] = "Dinning",
+        ["light.dining_b2"] = "Dinning",
+    };
+
+    [Fact]
+    public void ReadLightItems_GroupsFixturesDuplicatesAndRooms()
+    {
+        var aliases = JiboInteractionService.ParseNameAliases("Dinning cendelier=Dining chandelier; Dinning=Dining");
+
+        var lights = JiboInteractionService.ReadLightItems(HouseLightsJson, HouseAreas, aliases);
+
+        // House-wide "All lights" is left out; Kitchen and Hall groups replace their members (and the
+        // same-named copy of "Kitchen lightstrip"); the four bulbs (one with a typo) are one chandelier;
+        // the two "Bathroom" entities are one light.
+        Assert.Equal(
+            new[]
+            {
+                new JiboInteractionService.HouseLight("Dining chandelier", "Dining", true),
+                new JiboInteractionService.HouseLight("Hall lights", "Hall", false),
+                new JiboInteractionService.HouseLight("Kitchen lights", "Kitchen", true),
+                new JiboInteractionService.HouseLight("Bathroom", null, true),
+            },
+            lights);
+    }
+
+    [Fact]
+    public void LightsSpeechAndScreen_GoRoomByRoom()
+    {
+        var aliases = JiboInteractionService.ParseNameAliases("Dinning cendelier=Dining chandelier;Dinning=Dining");
+        var lights = JiboInteractionService.ReadLightItems(HouseLightsJson, HouseAreas, aliases);
+
+        Assert.Equal(
+            "3 of 4 lights are on. Dining: Dining chandelier. Kitchen: Kitchen lights. Other: Bathroom.",
+            JiboInteractionService.BuildLightsSpeech(lights));
+        Assert.Equal(
+            "House\nLights on: 3 / 4\nDining: Dining chandelier\nKitchen: Kitchen lights\nOther: Bathroom",
+            JiboInteractionService.BuildLightsScreen(lights));
+    }
+
+    [Fact]
+    public void LightsSpeech_WithoutRoomsKeepsTheFlatList()
+    {
+        var lights = JiboInteractionService.ReadLightItems(HouseLightsJson);
+
+        Assert.Equal(
+            "3 of 4 lights are on: Bathroom, Dinning cendelier and Kitchen.",
+            JiboInteractionService.BuildLightsSpeech(lights));
+    }
+
+    [Fact]
+    public void LightsSpeech_SingleLightNamesItsRoom()
+    {
+        JiboInteractionService.HouseLight[] lights =
+        [
+            new("Fridge light", "Kitchen", true),
+            new("Hall lights", "Hall", false),
+        ];
+
+        Assert.Equal("Only one light is on: Fridge light, in Kitchen. The other 1 are off.",
+            JiboInteractionService.BuildLightsSpeech(lights));
+    }
+
+    [Fact]
+    public void LightsSpeech_ManyLightsListsRoomsOnly()
+    {
+        var lights = Enumerable.Range(1, 11)
+            .Select(i => new JiboInteractionService.HouseLight($"Lamp {i}", i <= 6 ? "Kitchen" : i <= 10 ? "Office" : null, true))
+            .ToList();
+
+        Assert.Equal("11 of 11 lights are on, in Kitchen, Office and other rooms.",
+            JiboInteractionService.BuildLightsSpeech(lights));
+    }
+
+    [Fact]
+    public void ParseLightAreas_SkipsLightsWithoutArea()
+    {
+        var areas = JiboInteractionService.ParseLightAreas("light.a|Kitchen\nlight.b|\nlight.c|None\nlight.d| Master  Bedroom \n");
+
+        Assert.Equal(2, areas.Count);
+        Assert.Equal("Kitchen", areas["light.a"]);
+        Assert.Equal("Master Bedroom", areas["light.d"]);
     }
 }

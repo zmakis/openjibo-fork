@@ -92,12 +92,13 @@ public sealed partial class JiboInteractionService
             else
             {
                 var json = await response.Content.ReadAsStringAsync(timeout.Token);
-                (IReadOnlyList<string> On, int Total) lights;
+                var areas = await ReadLightAreasAsync(baseUri, config.Token, timeout.Token);
+                IReadOnlyList<HouseLight> lights;
                 HouseTemperature temperature;
                 IReadOnlyList<HouseWarning> warnings;
                 try
                 {
-                    lights = ReadLights(json);
+                    lights = ReadLightItems(json, areas, HomeAssistantNameAliases());
                     temperature = ReadTemperature(json, HomeAssistantInsideSensors());
                     warnings = ReadHouseWarnings(json, HouseWarningLimits());
                 }
@@ -110,12 +111,12 @@ public sealed partial class JiboInteractionService
                 }
 
                 logger?.LogInformation("House report: {On} of {Total} lights on; inside {Inside}, target {Target}.",
-                    lights.On.Count, lights.Total, temperature.Inside, temperature.Target);
+                    lights.Count(l => l.On), lights.Count, temperature.Inside, temperature.Target);
                 foreach (var warning in warnings)
                     logger?.LogWarning("House report: {Name} is {Value} (limit {Limit}).", warning.Name, warning.Value, warning.Limit);
-                speech = AppendLine(BuildHouseReportSpeech(lights.On, lights.Total), BuildTemperatureSpeech(temperature), " ");
+                speech = AppendLine(BuildLightsSpeech(lights), BuildTemperatureSpeech(temperature), " ");
                 speech = PrependWarningSpeech(warnings, speech);
-                screen = AppendLine(BuildHouseReportScreen(lights.On, lights.Total), BuildTemperatureScreen(temperature), "\n");
+                screen = AppendLine(BuildLightsScreen(lights), BuildTemperatureScreen(temperature), "\n");
                 screen = InsertWarningScreen(warnings, screen);
             }
         }
@@ -145,34 +146,39 @@ public sealed partial class JiboInteractionService
     /// <summary>Lights that are on (friendly names) and how many lights there are, from /api/states.</summary>
     internal static (IReadOnlyList<string> On, int Total) ReadLights(string statesJson)
     {
-        var on = new List<string>();
-        var total = 0;
-        using var document = JsonDocument.Parse(statesJson);
-        if (document.RootElement.ValueKind != JsonValueKind.Array) return (on, 0);
+        var lights = ReadLightItems(statesJson);
+        return (lights.Where(l => l.On).Select(l => l.Name).ToList(), lights.Count);
+    }
 
-        foreach (var entity in document.RootElement.EnumerateArray())
+    /// <summary>
+    /// Each light's Home Assistant area, from the read-only template API. Rooms are optional: on any
+    /// failure the report just lists the lights without rooms.
+    /// </summary>
+    private async Task<IReadOnlyDictionary<string, string>?> ReadLightAreasAsync(
+        Uri baseUri, string token, CancellationToken cancellationToken)
+    {
+        try
         {
-            var id = entity.TryGetProperty("entity_id", out var idElement) ? idElement.GetString() : null;
-            if (id is null || !id.StartsWith("light.", StringComparison.OrdinalIgnoreCase)) continue;
-            var state = entity.TryGetProperty("state", out var stateElement) ? stateElement.GetString() : null;
-            if (state is "unavailable" or "unknown") continue;
-            // Light groups would count their members twice.
-            if (entity.TryGetProperty("attributes", out var attributes) &&
-                attributes.TryGetProperty("entity_id", out var members) && members.ValueKind == JsonValueKind.Array)
-                continue;
+            using var request = new HttpRequestMessage(HttpMethod.Post, new Uri(baseUri, "api/template"));
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+            request.Content = new StringContent(
+                JsonSerializer.Serialize(new Dictionary<string, string> { ["template"] = LightAreasTemplate }),
+                System.Text.Encoding.UTF8, "application/json");
+            using var response = await HomeAssistantHttp.SendAsync(request, cancellationToken);
+            if (!response.IsSuccessStatusCode)
+            {
+                logger?.LogInformation("House report: no light rooms (template API answered {Status}).", (int)response.StatusCode);
+                return null;
+            }
 
-            total++;
-            if (!string.Equals(state, "on", StringComparison.OrdinalIgnoreCase)) continue;
-            var name = attributes.ValueKind == JsonValueKind.Object &&
-                       attributes.TryGetProperty("friendly_name", out var friendly) &&
-                       friendly.ValueKind == JsonValueKind.String
-                ? friendly.GetString()
-                : null;
-            on.Add(string.IsNullOrWhiteSpace(name) ? id["light.".Length..].Replace('_', ' ') : name.Trim());
+            return ParseLightAreas(await response.Content.ReadAsStringAsync(cancellationToken));
         }
-
-        on.Sort(StringComparer.OrdinalIgnoreCase);
-        return (on, total);
+        catch (Exception exception) when (
+            exception is HttpRequestException or OperationCanceledException && !cancellationToken.IsCancellationRequested)
+        {
+            logger?.LogInformation("House report: no light rooms ({Error}).", exception.GetType().Name);
+            return null;
+        }
     }
 
     /// <summary>Inside temperature, thermostat target (single value or heat/cool range) and unit, from /api/states.</summary>
