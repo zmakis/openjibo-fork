@@ -52,6 +52,10 @@ public sealed partial class JiboInteractionService
             return BuildStatsDecision(lowered, referenceLocalTime);
 
         if (!string.Equals(messageType, "TRIGGER", StringComparison.OrdinalIgnoreCase) &&
+            !isSkillOwnedListen && IsHouseReportConfigured() && IsInsideTemperatureRequest(lowered))
+            return await BuildHouseReportDecisionAsync(cancellationToken, temperatureOnly: true);
+
+        if (!string.Equals(messageType, "TRIGGER", StringComparison.OrdinalIgnoreCase) &&
             !isSkillOwnedListen && IsHouseReportConfigured() && IsHouseReportRequest(lowered))
             return await BuildHouseReportDecisionAsync(cancellationToken);
 

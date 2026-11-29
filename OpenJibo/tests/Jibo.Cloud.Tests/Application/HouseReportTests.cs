@@ -23,6 +23,25 @@ public sealed class HouseReportTests
     [InlineData("what's the weather", false)]
     [InlineData("what's the temperature outside", false)]
     [InlineData("the cat is inside the house", false)]
+    [InlineData("how's home", true)]
+    [InlineData("home status", true)]
+    [InlineData("what's happening at home", true)]
+    [InlineData("what is happening at the house?", true)]
+    [InlineData("what's going on at home", true)]
+    [InlineData("how's it going at home", true)]
+    [InlineData("how are things at the house", true)]
+    [InlineData("how is everything at home, jibo?", true)]
+    [InlineData("hows my home", true)]
+    [InlineData("anything new at home", true)]
+    [InlineData("give me a status update on the house", true)]
+    [InlineData("hey jibo, house report please!", true)]
+    [InlineData("how warm is it inside please", true)]
+    [InlineData("how's the weather at home", false)]
+    [InlineData("what's the weather at home", false)]
+    [InlineData("is there a home assistant update", false)]
+    [InlineData("i'm going home", false)]
+    [InlineData("what's happening", false)]
+    [InlineData("how's it going", false)]
     [InlineData("turn on the kitchen lights", false)]
     [InlineData("turn the lights off", false)]
     public void IsHouseReportRequest_MatchesReportPhrases(string text, bool expected)
@@ -273,10 +292,10 @@ public sealed class HouseReportTests
         var lights = JiboInteractionService.ReadLightItems(HouseLightsJson, HouseAreas, aliases);
 
         Assert.Equal(
-            "3 of 4 lights are on. Dining: Dining chandelier. Kitchen: Kitchen lights. Other: Bathroom.",
+            "3 of 4 lights are on. Dining: Dining chandelier. Kitchen lights. Other: Bathroom.",
             JiboInteractionService.BuildLightsSpeech(lights));
         Assert.Equal(
-            "House\nLights on: 3 / 4\nDining: Dining chandelier\nKitchen: Kitchen lights\nOther: Bathroom",
+            "House\nLights on: 3 / 4\nDining: Dining chandelier\nKitchen lights\nOther: Bathroom",
             JiboInteractionService.BuildLightsScreen(lights));
     }
 
@@ -322,5 +341,54 @@ public sealed class HouseReportTests
         Assert.Equal(2, areas.Count);
         Assert.Equal("Kitchen", areas["light.a"]);
         Assert.Equal("Master Bedroom", areas["light.d"]);
+    }
+
+    [Theory]
+    [InlineData("how's the temperature", true)]
+    [InlineData("How is the temperature?", true)]
+    [InlineData("hows the temperature jibo", true)]
+    [InlineData("how\u2019s the temperature in here", true)]
+    [InlineData("how's the temperature at home", true)]
+    [InlineData("how's the temperature in paris", false)]
+    [InlineData("how's the temperature tomorrow", false)]
+    [InlineData("how's the temperature outside", false)]
+    [InlineData("what's the weather", false)]
+    public void IsInsideTemperatureRequest_OnlyWithoutPlaceOrDay(string text, bool expected)
+    {
+        Assert.Equal(expected, JiboInteractionService.IsInsideTemperatureRequest(text));
+    }
+
+    [Fact]
+    public void LightsSpeech_SaysTheRoomOnceWhenTheLightIsNamedAfterIt()
+    {
+        JiboInteractionService.HouseLight[] lights =
+        [
+            new("Foyer", "Foyer", true),
+            new("Fridge light", "Kitchen", true),
+            new("Kitchen lights", "Kitchen", true),
+            new("Hall lights", "Hall", false),
+        ];
+
+        Assert.Equal("3 of 4 lights are on. Foyer. Kitchen: Fridge light and Kitchen lights.",
+            JiboInteractionService.BuildLightsSpeech(lights));
+        Assert.Equal("House\nLights on: 3 / 4\nFoyer\nKitchen: Fridge light, Kitchen lights",
+            JiboInteractionService.BuildLightsScreen(lights));
+        Assert.Equal("Only one light is on: Foyer. The other 1 are off.",
+            JiboInteractionService.BuildLightsSpeech([new("Foyer", "Foyer", true), new("Hall lights", "Hall", false)]));
+    }
+
+    [Fact]
+    public void ReadLightItems_DropsTheBrilliantBrandWord()
+    {
+        const string json = """
+        [
+          {"entity_id":"light.fridge","state":"on","attributes":{"friendly_name":"Kitchen Brilliant Fridge Light"}},
+          {"entity_id":"light.table","state":"off","attributes":{"friendly_name":"Kitchen brilliant Kitchen Table"}}
+        ]
+        """;
+
+        var lights = JiboInteractionService.ReadLightItems(json);
+
+        Assert.Equal(new[] { "Kitchen Fridge Light", "Kitchen Table" }, lights.Select(l => l.Name));
     }
 }

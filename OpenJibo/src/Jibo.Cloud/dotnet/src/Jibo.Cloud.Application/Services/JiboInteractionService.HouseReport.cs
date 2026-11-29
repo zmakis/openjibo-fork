@@ -18,21 +18,58 @@ public sealed partial class JiboInteractionService
 
     private static readonly HttpClient HomeAssistantHttp = new() { Timeout = TimeSpan.FromSeconds(6) };
 
+    // Matched against NormalizeHouseReportText: lowercase, straight apostrophes, no punctuation or filler words.
+    // "my/our/the" may come before house/home, and "things/everything/it ... going/looking/doing" may come
+    // before "at home", but no other words: "how's the weather at home" stays weather.
+    private const string HomeWord = @"((the|my|our)\s+)?(house|home)";
+
     private static readonly Regex HouseReportPattern = new(
-        @"\b(house|home)\s+(report|status|update)\b|" +
-        @"\bhow([’']?s|\s+is)\s+(the\s+)?(house|home)\b|" +
+        @"\b(house|home)\s+(report|status|update|summary|rundown|check)\b|" +
+        @"\b(report|status|update|summary|rundown)\s+(on|of|for)\s+" + HomeWord + @"\b|" +
+        @"\bhow('?s|\s+is|\s+are)\s+((things|everything|it|stuff)\s+)?((going|looking|doing)\s+)?((at|in|around)\s+)?" + HomeWord + @"\b|" +
+        @"\bwhat('?s|\s+is)\s+(happening|going\s+on|new|up)\s+((at|in|around|with)\s+)" + HomeWord + @"\b|" +
+        @"\b(anything|something)\s+(happening|going\s+on|new)\s+(at|in|around)\s+" + HomeWord + @"\b|" +
         @"\b(which|what)\s+lights\s+(are\s+)?on\b|" +
         @"\bare\s+(any|the)\s+lights\s+(still\s+)?on\b|" +
         @"\blights?\s+report\b|" +
         // Indoor temperature goes to the house report, not the weather.
         @"\b(temperature|temp|tempature)\s+(inside|indoors|in\s+the\s+(house|home))\b|" +
         @"\b(inside|indoor)\s+(temperature|temp|tempature)\b|" +
-        @"\b(how|what)\b.*\b(inside|indoors)\s*(the\s+(house|home))?\s*[?.!]*$|" +
+        @"\b(how|what)\b.*\b(inside|indoors)(\s+the\s+(house|home))?$|" +
         @"\b(how|what)\b.*\binside\s+the\s+(house|home)\b",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
+    private static readonly Regex HouseReportFiller = new(
+        @"\b(please|jibo|hey|hi|ok|okay|so|um|uh|now|right\s+now|today)\b", RegexOptions.CultureInvariant);
+
+    private static readonly Regex NonWord = new(@"[^\p{L}\p{N}'\s]+", RegexOptions.CultureInvariant);
+
+    internal static string NormalizeHouseReportText(string text)
+    {
+        var normalized = text.ToLowerInvariant().Replace('’', '\'').Replace('‘', '\'');
+        normalized = NonWord.Replace(normalized, " ");
+        normalized = HouseReportFiller.Replace(normalized, " ");
+        return Spaces.Replace(normalized, " ").Trim();
+    }
+
+    // "How's the temperature" with no place or day: the inside temperature, not the weather.
+    private static readonly Regex InsideTemperaturePattern = new(
+        @"^how('?s|\s+is)\s+the\s+(temperature|temp|tempature)(\s+(here|in\s+here|at\s+home|in\s+the\s+(house|home)))?$",
+        RegexOptions.CultureInvariant);
+
+    private static readonly Regex InsideTemperatureFiller = new(
+        @"\b(please|jibo|hey|hi|ok|okay)\b", RegexOptions.CultureInvariant);
+
+    internal static bool IsInsideTemperatureRequest(string lowered)
+    {
+        if (string.IsNullOrWhiteSpace(lowered)) return false;
+        var normalized = NonWord.Replace(lowered.ToLowerInvariant().Replace('’', '\'').Replace('‘', '\''), " ");
+        normalized = Spaces.Replace(InsideTemperatureFiller.Replace(normalized, " "), " ").Trim();
+        return InsideTemperaturePattern.IsMatch(normalized);
+    }
+
     internal static bool IsHouseReportRequest(string lowered) =>
-        !string.IsNullOrWhiteSpace(lowered) && HouseReportPattern.IsMatch(lowered);
+        !string.IsNullOrWhiteSpace(lowered) && HouseReportPattern.IsMatch(NormalizeHouseReportText(lowered));
 
     private static (Uri BaseUri, string Token)? HomeAssistantReadConfig()
     {
@@ -52,7 +89,12 @@ public sealed partial class JiboInteractionService
 
     private static readonly TimeSpan HouseReportTimeout = TimeSpan.FromSeconds(5);
 
-    private async Task<JiboInteractionDecision> BuildHouseReportDecisionAsync(CancellationToken cancellationToken)
+    /// <summary>
+    /// The house report, or with <paramref name="temperatureOnly"/> just the inside temperature
+    /// ("how's the temperature"): same Home Assistant read, no lights or warnings.
+    /// </summary>
+    private async Task<JiboInteractionDecision> BuildHouseReportDecisionAsync(
+        CancellationToken cancellationToken, bool temperatureOnly = false)
     {
         if (HomeAssistantReadConfig() is not { } config)
         {
@@ -92,7 +134,7 @@ public sealed partial class JiboInteractionService
             else
             {
                 var json = await response.Content.ReadAsStringAsync(timeout.Token);
-                var areas = await ReadLightAreasAsync(baseUri, config.Token, timeout.Token);
+                var areas = temperatureOnly ? null : await ReadLightAreasAsync(baseUri, config.Token, timeout.Token);
                 IReadOnlyList<HouseLight> lights;
                 HouseTemperature temperature;
                 IReadOnlyList<HouseWarning> warnings;
@@ -114,10 +156,20 @@ public sealed partial class JiboInteractionService
                     lights.Count(l => l.On), lights.Count, temperature.Inside, temperature.Target);
                 foreach (var warning in warnings)
                     logger?.LogWarning("House report: {Name} is {Value} (limit {Limit}).", warning.Name, warning.Value, warning.Limit);
-                speech = AppendLine(BuildLightsSpeech(lights), BuildTemperatureSpeech(temperature), " ");
-                speech = PrependWarningSpeech(warnings, speech);
-                screen = AppendLine(BuildLightsScreen(lights), BuildTemperatureScreen(temperature), "\n");
-                screen = InsertWarningScreen(warnings, screen);
+                if (temperatureOnly)
+                {
+                    speech = temperature.IsEmpty
+                        ? "I can't see an inside temperature in Home Assistant."
+                        : BuildTemperatureSpeech(temperature);
+                    screen = temperature.IsEmpty ? "Inside\nNo temperature" : "Inside\n" + BuildTemperatureScreen(temperature);
+                }
+                else
+                {
+                    speech = AppendLine(BuildLightsSpeech(lights), BuildTemperatureSpeech(temperature), " ");
+                    speech = PrependWarningSpeech(warnings, speech);
+                    screen = AppendLine(BuildLightsScreen(lights), BuildTemperatureScreen(temperature), "\n");
+                    screen = InsertWarningScreen(warnings, screen);
+                }
             }
         }
         catch (Exception exception) when (

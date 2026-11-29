@@ -74,6 +74,30 @@ public sealed partial class JiboInteractionService
 
     private static string CleanName(string name) => Spaces.Replace(name, " ").Trim();
 
+    // Brand words that add nothing when spoken ("Kitchen Brilliant Fridge Light" -> "Kitchen Fridge Light").
+    private static readonly Regex BrandWords = new(@"\bBrilliant\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    private static readonly Regex RepeatedWord = new(@"\b(\w+)(\s+\1\b)+", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    private static string CleanLightName(string name)
+    {
+        // Dropping the brand can leave "Kitchen Kitchen Table": say the repeated word once.
+        var cleaned = CleanName(RepeatedWord.Replace(BrandWords.Replace(name, " "), "$1"));
+        return cleaned.Length > 0 ? cleaned : CleanName(name);
+    }
+
+    /// <summary>True when the light's name only repeats its room ("Foyer" in Foyer, "Dining lights" in Dining).</summary>
+    private static bool NameIsRoom(string name, string? room) =>
+        room is not null &&
+        (name.Equals(room, StringComparison.OrdinalIgnoreCase) ||
+         name.Equals(room + " lights", StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>"Foyer" or "Dining lights" when the room's only light repeats the room name, else "Kitchen: a and b".</summary>
+    private static string DescribeRoom(string room, IReadOnlyList<string> names, string separator) =>
+        names.Count == 1 && NameIsRoom(names[0], room == "Other" ? null : room)
+            ? names[0]
+            : $"{room}: {(separator == "and" ? JoinLightNames(names) : string.Join(separator, names))}";
+
     private static string Alias(string name, IReadOnlyDictionary<string, string>? aliases) =>
         aliases is not null && aliases.TryGetValue(name, out var renamed) ? renamed : name;
 
@@ -182,7 +206,7 @@ public sealed partial class JiboInteractionService
             if (entity.TryGetProperty("attributes", out var attributes) && attributes.ValueKind == JsonValueKind.Object)
             {
                 if (attributes.TryGetProperty("friendly_name", out var friendly) && friendly.ValueKind == JsonValueKind.String)
-                    name = CleanName(friendly.GetString() ?? "");
+                    name = CleanLightName(friendly.GetString() ?? "");
                 if (attributes.TryGetProperty("entity_id", out var memberElement) && memberElement.ValueKind == JsonValueKind.Array)
                     members = memberElement.EnumerateArray()
                         .Where(m => m.ValueKind == JsonValueKind.String)
@@ -263,7 +287,9 @@ public sealed partial class JiboInteractionService
 
         var total = lights.Count;
         if (on.Count == 1)
-            return $"Only one light is on: {on[0].Name}, in {on[0].Room}. The other {total - 1} are off.";
+            return NameIsRoom(on[0].Name, on[0].Room)
+                ? $"Only one light is on: {on[0].Name}. The other {total - 1} are off."
+                : $"Only one light is on: {on[0].Name}, in {on[0].Room}. The other {total - 1} are off.";
 
         var rooms = LightsOnByRoom(lights);
         if (on.Count > MaxSpokenLights)
@@ -274,7 +300,7 @@ public sealed partial class JiboInteractionService
         }
 
         return $"{on.Count} of {total} lights are on. " +
-               string.Join(" ", rooms.Select(r => $"{r.Room}: {JoinLightNames(r.Names)}."));
+               string.Join(" ", rooms.Select(r => DescribeRoom(r.Room, r.Names, "and") + "."));
     }
 
     /// <summary>"Lights on: 4 / 30" then one "Room: a, b" line per room.</summary>
@@ -286,7 +312,7 @@ public sealed partial class JiboInteractionService
 
         var lines = new List<string> { "House", $"Lights on: {on.Count} / {lights.Count}" };
         var rooms = LightsOnByRoom(lights);
-        lines.AddRange(rooms.Take(MaxNamesOnScreen).Select(r => $"{r.Room}: {string.Join(", ", r.Names)}"));
+        lines.AddRange(rooms.Take(MaxNamesOnScreen).Select(r => DescribeRoom(r.Room, r.Names, ", ")));
         if (rooms.Count > MaxNamesOnScreen) lines.Add($"+{rooms.Count - MaxNamesOnScreen} more rooms");
         return string.Join("\n", lines);
     }
