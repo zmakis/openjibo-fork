@@ -16,6 +16,14 @@
 - Solution file: `OpenJibo/OpenJibo.slnx`. Tests: `OpenJibo/tests/Jibo.Cloud.Tests`.
 
 ## Deploying the cloud service
-- From `OpenJibo/`: `docker compose --profile self-hosted build api && docker compose --profile self-hosted up -d --no-deps api`.
-- An `.env` change alone only needs `docker compose --profile self-hosted up -d --no-deps api` (no rebuild).
+- Small changes ALWAYS use the fast dev loop: `OpenJibo/scripts/dev/fast-api.sh`. It runs `dotnet publish`
+  in the SDK container and restarts only the api with the output mounted over `/app/api`
+  (`OpenJibo/docker-compose.dev.yml`). About 45 s warm. Whisper, ffmpeg etc. stay as in the last image.
+- A full Docker build is ONLY for releases. From `OpenJibo/`:
+  `docker compose --profile self-hosted build api && docker compose --profile self-hosted up -d --no-deps api`
+  (plain compose, without the dev override, so the image's own api is used again).
+- An `.env` change alone: with the dev loop running,
+  `docker compose -f docker-compose.yml -f docker-compose.dev.yml --profile self-hosted up -d --no-deps api`;
+  otherwise the same command without `-f` options. No rebuild either way.
+- Migrations are not part of the fast loop; a schema change needs the release build.
 - `.env` holds secrets (Home Assistant token etc.): never print or commit it.

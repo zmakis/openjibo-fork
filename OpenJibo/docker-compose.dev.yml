@@ -1,0 +1,10 @@
+# Fast dev loop: run locally published api output inside the normal api image.
+# Only /app/api is replaced; whisper (/usr/bin/whisper.cpp), ffmpeg and everything else come from the image.
+# Use scripts/dev/fast-api.sh, which publishes into artifacts/dev/publish/api and restarts only the api.
+#
+# Releases do not use this file: `docker compose --profile self-hosted build api` and
+# `docker compose --profile self-hosted up -d --no-deps api` (that also drops this mount again).
+services:
+  api:
+    volumes:
+      - ./artifacts/dev/publish/api:/app/api:ro
