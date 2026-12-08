@@ -30,7 +30,7 @@ public sealed partial class JiboInteractionService
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     private static readonly Regex TvPlayPattern = new(
-        @"\b(?:show(?:\s+me)?|put\s+on|play|watch|turn\s+on|switch\s+to|change\s+to|go\s+to|open)\s+(?<name>.+)$",
+        @"\b(?:show(?:\s+me)?|(?:so|sure|shall|shoe)\s+(?:me|meet|mi|my)|put\s+on|play|watch|turn\s+on|switch\s+to|change\s+to|go\s+to|open)\s+(?<name>.+)$",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     private static readonly Regex TvStopPattern = new(
@@ -43,7 +43,7 @@ public sealed partial class JiboInteractionService
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     private static readonly Regex TvGridPattern = new(
-        @"\b(?:show|open|bring\s+up)\s+(?:me\s+)?(?:the\s+)?(?:tv\s+)?(?:channels|channel\s+list|tv\s+menu|tv\s+guide)\b|" +
+        @"\b(?:show|so|sure|shall|shoe|open|bring\s+up)\s+(?:me\s+|meet\s+|mi\s+|my\s+)?(?:the\s+)?(?:tv\s+)?(?:channels|channel\s+list|tv\s+menu|tv\s+guide)\b|" +
         @"\btv\s+(?:menu|guide)\b|^\s*(?:hey\s+)?(?:jibo[\s,]+)?(?:jibo\s+)?tv\s*[.!?]?\s*$|\b(?:turn\s+on|open)\s+(?:the\s+)?(?:tv|television|jibo\s+tv)\s*[.!?]?\s*$",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
@@ -162,9 +162,20 @@ public sealed partial class JiboInteractionService
     internal static TvChannelSetting? MatchTvChannel(string lowered, IEnumerable<TvChannelSetting> channels)
     {
         if (string.IsNullOrWhiteSpace(lowered)) return null;
-        var match = TvPlayPattern.Match(lowered.Trim().TrimEnd('.', '!', '?'));
-        if (!match.Success) return null;
-        var spoken = NormalizeTvName(match.Groups["name"].Value);
+        var cleaned = lowered.Trim().TrimEnd('.', '!', '?');
+        var match = TvPlayPattern.Match(cleaned);
+        string spoken;
+        if (match.Success)
+            spoken = NormalizeTvName(match.Groups["name"].Value);
+        else
+        {
+            // Just the channel name, e.g. "Alpha" or "Hey Jibo, Skai": must equal a name exactly.
+            var bare = NormalizeTvName(Regex.Replace(cleaned, @"^\s*(?:hey\s+)?jibo[\s,]*", string.Empty));
+            var exact = channels.FirstOrDefault(c => c.Enabled && !string.IsNullOrWhiteSpace(c.Url) &&
+                new[] { c.Name }.Concat(c.Aliases.Split(',', StringSplitOptions.RemoveEmptyEntries))
+                    .Any(n => NormalizeTvName(n) is { Length: >= 3 } key && key == bare));
+            return exact;
+        }
         if (spoken.Length == 0) return null;
 
         TvChannelSetting? best = null;

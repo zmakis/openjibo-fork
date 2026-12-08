@@ -24,6 +24,10 @@ public sealed class JiboTvTests
     [InlineData("show me antenna", "ANT1")]
     [InlineData("switch to star", "Star Channel")]
     [InlineData("watch star channel please", "Star Channel")]
+    [InlineData("so me alpha", "Alpha HD")]
+    [InlineData("so meet open", "Open")]
+    [InlineData("alpha", "Alpha HD")]
+    [InlineData("hey jibo, skai.", "Skai")]
     public void MatchTvChannel_FindsTheNamedChannel(string text, string expected)
     {
         Assert.Equal(expected, JiboInteractionService.MatchTvChannel(text, Channels)?.Name);
@@ -35,6 +39,7 @@ public sealed class JiboTvTests
     [InlineData("turn on the lights")]
     [InlineData("show me mega")] // not ticked
     [InlineData("what time is it")]
+    [InlineData("i am alpha")]
     public void MatchTvChannel_IgnoresOtherRequests(string text)
     {
         Assert.Null(JiboInteractionService.MatchTvChannel(text, Channels));
@@ -94,6 +99,7 @@ public sealed class JiboTvTests
     [InlineData("show me the channels", true)]
     [InlineData("hey jibo, tv", true)]
     [InlineData("jibo tv", true)]
+    [InlineData("so meet the channels", true)]
     [InlineData("open the tv menu", true)]
     [InlineData("turn on the tv", true)]
     [InlineData("show me alpha", false)]
