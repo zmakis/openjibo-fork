@@ -53,11 +53,19 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 // ---------- SSH tunnel to Jibo's face page ----------
 
+// ssh wants a private key file only its owner can read, so the read-only mounted key is copied once.
 function prepareKey() {
-  if (!fs.existsSync(KEY_SOURCE) || fs.statSync(KEY_SOURCE).size === 0) return false;
-  fs.copyFileSync(KEY_SOURCE, KEY_COPY);
-  fs.chmodSync(KEY_COPY, 0o600);
-  return true;
+  try {
+    if (fs.existsSync(KEY_COPY) && fs.statSync(KEY_COPY).size > 0) return true;
+    if (!fs.existsSync(KEY_SOURCE) || fs.statSync(KEY_SOURCE).size === 0) return false;
+    const key = fs.readFileSync(KEY_SOURCE);
+    try { fs.unlinkSync(KEY_COPY); } catch {}
+    fs.writeFileSync(KEY_COPY, key, { mode: 0o600 });
+    return true;
+  } catch (e) {
+    log("SSH key:", e.message);
+    return fs.existsSync(KEY_COPY);
+  }
 }
 
 function portOpen(port) {
