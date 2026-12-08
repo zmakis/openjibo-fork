@@ -470,6 +470,9 @@ http.createServer((req, res) => {
         await hideGrid().catch(() => {});
         return send(res, 200, { status: "stopped" });
       }
+      // Instant answer for the API ("is TV on?"), without asking Jibo anything.
+      if (url.pathname === "/playing")
+        return send(res, 200, { playing: current ? current.name : null });
       if (url.pathname === "/status") {
         let player = null;
         try { player = current ? await evaluateOnFace(PLAYER_STATE_SCRIPT) : null; } catch (e) { player = { error: e.message }; }

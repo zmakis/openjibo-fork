@@ -18,7 +18,7 @@ public sealed partial class JiboInteractionService
     internal const string JiboTvIntent = "jibo_tv";
 
     private static readonly HttpClient TvHttp = new() { Timeout = TimeSpan.FromSeconds(5) };
-    private static readonly HttpClient TvStatusHttp = new() { Timeout = TimeSpan.FromMilliseconds(800) };
+    private static readonly HttpClient TvStatusHttp = new() { Timeout = TimeSpan.FromMilliseconds(1500) };
 
     private static readonly Regex TvVolumePattern = new(
         @"\b(?:volume|louder|quieter|softer|mute|unmute|too\s+loud|too\s+quiet|can'?t\s+hear)\b",
@@ -130,7 +130,7 @@ public sealed partial class JiboInteractionService
         try
         {
             using var document = System.Text.Json.JsonDocument.Parse(
-                await TvStatusHttp.GetStringAsync(serviceUrl + "/status", cancellationToken));
+                await TvStatusHttp.GetStringAsync(serviceUrl + "/playing", cancellationToken));
             return document.RootElement.TryGetProperty("playing", out var playing) &&
                    playing.ValueKind == System.Text.Json.JsonValueKind.String;
         }
