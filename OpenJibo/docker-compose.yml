@@ -125,6 +125,32 @@ services:
     profiles:
       - self-hosted
 
+  tv:
+    # Jibo TV (fork): "Hey Jibo, show me Alpha". Converts one channel at a time, only while
+    # watching, and plays it on Jibo's face. Off unless OPENJIBO_TV_URL is set for the api.
+    build:
+      context: ./tv
+    image: openjibo-tv:self-hosted
+    environment:
+      JIBO_HOST: ${OPENJIBO_JIBO_HOST:-}
+      TV_PUBLIC_BASE: ${OPENJIBO_TV_PUBLIC_BASE:-}
+      TV_HEIGHT: ${OPENJIBO_TV_HEIGHT:-540}
+      TV_BITRATE_K: ${OPENJIBO_TV_BITRATE_K:-1200}
+      TV_MAX_MINUTES: ${OPENJIBO_TV_MAX_MINUTES:-120}
+    ports:
+      - "8091:8091"
+    volumes:
+      # Private SSH key that logs in to Jibo as root (read only). Never commit it.
+      - ${OPENJIBO_TV_SSH_KEY:-/dev/null}:/ssh/id:ro
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
+    profiles:
+      - self-hosted
+
   postgres:
     image: postgres:16-alpine
     restart: unless-stopped

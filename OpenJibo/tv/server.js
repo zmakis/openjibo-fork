@@ -1,0 +1,278 @@
+// OpenJibo TV helper (fork): plays one live TV channel on Jibo's face.
+//
+// "Hey Jibo, show me Alpha" -> the API calls POST /play here. This service then
+//   1. converts the channel with ffmpeg to something Jibo's 2016 Chrome can play
+//      (H.264, 540p, ~1.2 Mbit/s, plain http HLS) - one channel at a time, only while watching;
+//   2. opens an SSH tunnel to Jibo's face page (Electron remote debugging on 127.0.0.1:9222)
+//      and puts a full-screen video player over his face (nothing on the robot is changed;
+//      a restart of Jibo undoes everything).
+// "Hey Jibo, stop TV" -> POST /stop: the player is removed and ffmpeg stops.
+// Tapping Jibo's screen also stops it.
+//
+// Ports: 8091 = media for Jibo (published on the LAN), 8092 = control (docker network only).
+
+"use strict";
+const http = require("http");
+const fs = require("fs");
+const path = require("path");
+const net = require("net");
+const { spawn } = require("child_process");
+
+const MEDIA_PORT = +(process.env.TV_MEDIA_PORT || 8091);
+const CONTROL_PORT = +(process.env.TV_CONTROL_PORT || 8092);
+const JIBO_HOST = (process.env.JIBO_HOST || "").trim();
+const JIBO_USER = (process.env.JIBO_SSH_USER || "root").trim();
+const PUBLIC_BASE = (process.env.TV_PUBLIC_BASE || "").trim().replace(/\/+$/, "");
+const HEIGHT = +(process.env.TV_HEIGHT || 540);
+const BITRATE_K = +(process.env.TV_BITRATE_K || 1200);
+const DEFAULT_MAX_MIN = +(process.env.TV_MAX_MINUTES || 120);
+const TUNNEL_PORT = 9223;
+const LIVE_DIR = "/tmp/live";
+const HLS_JS = require.resolve("hls.js/dist/hls.min.js");
+const KEY_SOURCE = "/ssh/id";
+const KEY_COPY = "/tmp/jibo_key";
+
+let ffmpeg = null;
+let ffmpegLog = [];
+let tunnel = null;
+let current = null; // { name, startedAt, stopTimer }
+let watchTimer = null;
+
+const log = (...a) => console.log(new Date().toISOString(), ...a);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+// ---------- SSH tunnel to Jibo's face page ----------
+
+function prepareKey() {
+  if (!fs.existsSync(KEY_SOURCE) || fs.statSync(KEY_SOURCE).size === 0) return false;
+  fs.copyFileSync(KEY_SOURCE, KEY_COPY);
+  fs.chmodSync(KEY_COPY, 0o600);
+  return true;
+}
+
+function portOpen(port) {
+  return new Promise(resolve => {
+    const s = net.connect(port, "127.0.0.1");
+    s.once("connect", () => { s.destroy(); resolve(true); });
+    s.once("error", () => resolve(false));
+  });
+}
+
+async function ensureTunnel() {
+  if (tunnel && tunnel.exitCode === null && await portOpen(TUNNEL_PORT)) return;
+  if (!JIBO_HOST) throw new Error("JIBO_HOST is not set");
+  if (!prepareKey()) throw new Error("no SSH key mounted at /ssh/id (OPENJIBO_TV_SSH_KEY)");
+  if (tunnel && tunnel.exitCode === null) tunnel.kill();
+  tunnel = spawn("ssh", [
+    "-N", "-i", KEY_COPY,
+    "-o", "BatchMode=yes",
+    "-o", "ExitOnForwardFailure=yes",
+    "-o", "StrictHostKeyChecking=accept-new",
+    "-o", "UserKnownHostsFile=/tmp/known_hosts",
+    // Jibo's old SSH server may only offer older host key types.
+    "-o", "HostKeyAlgorithms=+ssh-rsa",
+    "-o", "PubkeyAcceptedAlgorithms=+ssh-rsa",
+    "-o", "ServerAliveInterval=15",
+    "-L", `${TUNNEL_PORT}:127.0.0.1:9222`,
+    `${JIBO_USER}@${JIBO_HOST}`
+  ], { stdio: ["ignore", "ignore", "pipe"] });
+  let err = "";
+  tunnel.stderr.on("data", d => { err += d; });
+  for (let i = 0; i < 40; i++) {
+    if (await portOpen(TUNNEL_PORT)) return;
+    if (tunnel.exitCode !== null) throw new Error("SSH to Jibo failed: " + err.trim().slice(-300));
+    await sleep(250);
+  }
+  throw new Error("SSH tunnel to Jibo did not open");
+}
+
+// ---------- Chrome DevTools on Jibo's face page ----------
+
+async function facePageSocketUrl() {
+  const res = await fetch(`http://127.0.0.1:${TUNNEL_PORT}/json`);
+  const pages = await res.json();
+  const page = pages.find(p => p.type === "page" && /@be\/be\/index\.html/.test(p.url || "")) ||
+               pages.find(p => p.type === "page");
+  if (!page) throw new Error("Jibo's face page was not found");
+  return page.webSocketDebuggerUrl.replace(/ws:\/\/[^/]+/, `ws://127.0.0.1:${TUNNEL_PORT}`);
+}
+
+async function evaluateOnFace(expression) {
+  await ensureTunnel();
+  const url = await facePageSocketUrl();
+  return await new Promise((resolve, reject) => {
+    const ws = new WebSocket(url);
+    const timer = setTimeout(() => { try { ws.close(); } catch {} reject(new Error("face page timeout")); }, 8000);
+    ws.onopen = () => ws.send(JSON.stringify({ id: 1, method: "Runtime.evaluate", params: { expression, returnByValue: true } }));
+    ws.onmessage = e => {
+      const msg = JSON.parse(e.data);
+      if (msg.id !== 1) return;
+      clearTimeout(timer);
+      ws.close();
+      if (msg.result && msg.result.exceptionDetails) reject(new Error(msg.result.exceptionDetails.text));
+      else resolve(msg.result && msg.result.result ? msg.result.result.value : undefined);
+    };
+    ws.onerror = () => { clearTimeout(timer); reject(new Error("face page connection failed")); };
+  });
+}
+
+// The player put over Jibo's face. Written for Chrome 53 (ES5, no arrow functions).
+function playerScript(streamUrl, title) {
+  return `(function(){
+  var old=document.getElementById("jibotv"); if(old){ if(window.__jibotvHls){window.__jibotvHls.destroy();} old.parentNode.removeChild(old); }
+  var box=document.createElement("div"); box.id="jibotv";
+  box.style.cssText="position:fixed;left:0;top:0;width:1280px;height:720px;z-index:99999;background:#000";
+  var v=document.createElement("video"); v.autoplay=true;
+  v.style.cssText="width:1280px;height:720px;background:#000";
+  var label=document.createElement("div"); label.textContent=${JSON.stringify(title)};
+  label.style.cssText="position:absolute;left:0;right:0;top:300px;text-align:center;color:#fff;font:48px sans-serif";
+  box.appendChild(v); box.appendChild(label); document.body.appendChild(box);
+  v.addEventListener("playing", function(){ label.style.display="none"; });
+  var stop=function(){ if(window.__jibotvHls){window.__jibotvHls.destroy(); window.__jibotvHls=null;} if(box.parentNode){box.parentNode.removeChild(box);} };
+  box.addEventListener("click", stop); box.addEventListener("touchstart", stop);
+  var start=function(){ var h=new Hls({liveSyncDurationCount:3}); window.__jibotvHls=h;
+    h.on(Hls.Events.ERROR,function(e,d){ if(d.fatal){ if(d.type==="networkError"){h.startLoad();} else if(d.type==="mediaError"){h.recoverMediaError();} } });
+    h.loadSource(${JSON.stringify(streamUrl)}); h.attachMedia(v); };
+  if(window.Hls){ start(); } else { var s=document.createElement("script"); s.src=${JSON.stringify(PUBLIC_BASE + "/hls.min.js")}; s.onload=start; document.head.appendChild(s); }
+  return "playing";
+})()`;
+}
+
+const REMOVE_SCRIPT = `(function(){var b=document.getElementById("jibotv");if(window.__jibotvHls){window.__jibotvHls.destroy();window.__jibotvHls=null;}if(b&&b.parentNode){b.parentNode.removeChild(b);return "removed";}return "none";})()`;
+const PRESENT_SCRIPT = `!!document.getElementById("jibotv")`;
+
+// ---------- ffmpeg ----------
+
+function startFfmpeg(sourceUrl) {
+  fs.rmSync(LIVE_DIR, { recursive: true, force: true });
+  fs.mkdirSync(LIVE_DIR, { recursive: true });
+  ffmpegLog = [];
+  const args = [
+    "-hide_banner", "-loglevel", "warning",
+    "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
+    "-i", sourceUrl,
+    "-map", "0:v:0", "-map", "0:a:0?",
+    "-vf", `scale=-2:${HEIGHT}`, "-r", "25",
+    "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency", "-profile:v", "main",
+    "-b:v", `${BITRATE_K}k`, "-maxrate", `${Math.round(BITRATE_K * 1.2)}k`, "-bufsize", `${BITRATE_K * 2}k`,
+    "-g", "50", "-keyint_min", "50", "-sc_threshold", "0",
+    "-c:a", "aac", "-b:a", "96k", "-ac", "2",
+    "-f", "hls", "-hls_time", "2", "-hls_list_size", "6", "-hls_flags", "delete_segments",
+    path.join(LIVE_DIR, "index.m3u8")
+  ];
+  const proc = spawn("ffmpeg", args, { stdio: ["ignore", "ignore", "pipe"] });
+  proc.stderr.on("data", d => {
+    ffmpegLog.push(...String(d).split("\n").filter(Boolean));
+    ffmpegLog = ffmpegLog.slice(-20);
+  });
+  proc.on("exit", code => {
+    log(`ffmpeg exited (${code})`, ffmpegLog.slice(-3).join(" | "));
+    if (ffmpeg === proc) { ffmpeg = null; stop("converter stopped").catch(() => {}); }
+  });
+  return proc;
+}
+
+async function waitForSegments(min, timeoutMs) {
+  const playlist = path.join(LIVE_DIR, "index.m3u8");
+  const until = Date.now() + timeoutMs;
+  while (Date.now() < until) {
+    if (!ffmpeg) throw new Error("the converter could not read the channel: " + ffmpegLog.slice(-2).join(" | "));
+    if (fs.existsSync(playlist)) {
+      const count = (fs.readFileSync(playlist, "utf8").match(/\.ts/g) || []).length;
+      if (count >= min) return;
+    }
+    await sleep(500);
+  }
+  throw new Error("the channel took too long to start");
+}
+
+// ---------- play / stop ----------
+
+async function play(name, sourceUrl, maxMinutes) {
+  if (!PUBLIC_BASE) throw new Error("TV_PUBLIC_BASE is not set");
+  await stop("switching channel");
+  log(`play: ${name}`);
+  ffmpeg = startFfmpeg(sourceUrl);
+  current = { name, startedAt: new Date().toISOString(), stopTimer: null };
+  try {
+    await waitForSegments(3, 30000);
+    await evaluateOnFace(playerScript(`${PUBLIC_BASE}/live/index.m3u8?t=${Date.now()}`, name));
+  } catch (e) {
+    log("play failed:", e.message);
+    await stop("start failed");
+    throw e;
+  }
+  const minutes = maxMinutes > 0 ? maxMinutes : DEFAULT_MAX_MIN;
+  current.stopTimer = setTimeout(() => stop("time limit").catch(() => {}), minutes * 60000);
+  // If the player disappears (screen tapped, Jibo restarted), stop converting.
+  watchTimer = setInterval(async () => {
+    try {
+      if (!(await evaluateOnFace(PRESENT_SCRIPT))) await stop("player closed on Jibo");
+    } catch { /* Jibo busy or rebooting: check again next time */ }
+  }, 20000);
+}
+
+async function stop(reason) {
+  if (watchTimer) { clearInterval(watchTimer); watchTimer = null; }
+  if (current && current.stopTimer) clearTimeout(current.stopTimer);
+  const was = current;
+  current = null;
+  const proc = ffmpeg;
+  ffmpeg = null;
+  if (proc && proc.exitCode === null) proc.kill("SIGTERM");
+  if (was) {
+    log(`stop: ${was.name} (${reason})`);
+    try { await evaluateOnFace(REMOVE_SCRIPT); } catch (e) { log("remove player:", e.message); }
+  }
+}
+
+// ---------- HTTP ----------
+
+function send(res, code, body, type) {
+  res.writeHead(code, { "Content-Type": type || "application/json", "Cache-Control": "no-cache", "Access-Control-Allow-Origin": "*" });
+  res.end(typeof body === "string" || Buffer.isBuffer(body) ? body : JSON.stringify(body));
+}
+
+// Media for Jibo: the converted stream and the player library.
+http.createServer((req, res) => {
+  const url = new URL(req.url, "http://x");
+  if (url.pathname === "/hls.min.js") return send(res, 200, fs.readFileSync(HLS_JS), "application/javascript");
+  const m = url.pathname.match(/^\/live\/([\w.-]+)$/);
+  if (m) {
+    const file = path.join(LIVE_DIR, m[1]);
+    if (!fs.existsSync(file)) return send(res, 404, "not found", "text/plain");
+    const type = file.endsWith(".m3u8") ? "application/vnd.apple.mpegurl" : "video/mp2t";
+    return send(res, 200, fs.readFileSync(file), type);
+  }
+  send(res, 404, "not found", "text/plain");
+}).listen(MEDIA_PORT, () => log(`media on :${MEDIA_PORT}`));
+
+// Control for the OpenJibo API (not published outside the docker network).
+http.createServer((req, res) => {
+  const url = new URL(req.url, "http://x");
+  let body = "";
+  req.on("data", d => { body += d; if (body.length > 10000) req.destroy(); });
+  req.on("end", async () => {
+    try {
+      if (req.method === "POST" && url.pathname === "/play") {
+        const { name, url: source, maxMinutes } = JSON.parse(body || "{}");
+        if (!source || !/^https?:\/\//i.test(source)) return send(res, 400, { error: "url required" });
+        // Answer at once: starting takes ~10 s and Jibo speaks meanwhile.
+        send(res, 202, { status: "starting", name });
+        play(String(name || "TV"), source, +maxMinutes || 0).catch(() => {});
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/stop") {
+        await stop("asked to stop");
+        return send(res, 200, { status: "stopped" });
+      }
+      if (url.pathname === "/status")
+        return send(res, 200, { playing: current ? current.name : null, since: current ? current.startedAt : null, converterLog: ffmpegLog.slice(-5) });
+      send(res, 404, { error: "not found" });
+    } catch (e) {
+      send(res, 500, { error: e.message });
+    }
+  });
+}).listen(CONTROL_PORT, () => log(`control on :${CONTROL_PORT}, Jibo=${JIBO_HOST || "(not set)"}, public=${PUBLIC_BASE || "(not set)"}`));
+
+process.on("SIGTERM", async () => { await stop("shutting down"); if (tunnel) tunnel.kill(); process.exit(0); });

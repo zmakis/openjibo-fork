@@ -72,6 +72,21 @@ the brain. Everything is opt-in or has a switch in `.env`. See `.env.example` fo
   Oikonomikos Taxydromos, Dimokratia, Avgi, Documento; you can add any other RSS feed.
   Changes apply from the next question, no restart. Saved in `/data/jibo-settings.json`.
 
+## Jibo TV ("show me Alpha")
+- "Hey Jibo, show me Alpha" plays a live TV channel on his face; "Hey Jibo, stop TV" (or tapping
+  his screen) stops it; "what channels do you have" lists them. It also stops by itself after the
+  time set on the settings page (default 120 minutes).
+- How it works: Jibo's face is an Electron (Chrome 53) page. It plays H.264 but not H.265, and it
+  rejects modern https certificates. So the `tv` service converts the one channel being watched
+  with ffmpeg (H.264, 540p, ~1.2 Mbit/s, plain http HLS on port 8091) and, through an SSH tunnel to
+  Jibo's remote-debugging port, puts a full-screen hls.js player over his face. Nothing on the robot
+  is changed; restarting Jibo undoes it. Tested: 540p plays with under 1% dropped frames.
+- Channels: settings page, "Jibo TV channels". Add one (name, other names the speech recogniser may
+  hear, `.m3u8` address) or paste a whole M3U playlist. Addresses stay in `/data/jibo-settings.json`,
+  never in the code.
+- Setup: `OPENJIBO_TV_URL`, `OPENJIBO_JIBO_HOST`, `OPENJIBO_TV_SSH_KEY`, `OPENJIBO_TV_PUBLIC_BASE` in
+  `.env` (see `.env.example`), then `docker compose --profile self-hosted up -d --build tv`.
+
 ## Daily stats ("how was your day?")
 - Say "Hey Jibo, how was your day?", "show me your stats", "how many conversations did you have"
   or "how was your week". Jibo says the numbers and shows them as text on his face.

@@ -63,6 +63,11 @@ public sealed partial class JiboInteractionService
             !isSkillOwnedListen && IsGreekNewsRequest(lowered))
             return await BuildGreekNewsDecisionAsync(cancellationToken);
 
+        if (!string.Equals(messageType, "TRIGGER", StringComparison.OrdinalIgnoreCase) &&
+            !isSkillOwnedListen && IsJiboTvConfigured() &&
+            await TryBuildJiboTvDecisionAsync(lowered, cancellationToken) is { } tvDecision)
+            return tvDecision;
+
         if (string.Equals(messageType, "TRIGGER", StringComparison.OrdinalIgnoreCase))
         {
             if (RequiresLinkedUser(turn))

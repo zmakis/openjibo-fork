@@ -1,0 +1,196 @@
+using System.Globalization;
+using System.Net.Http.Json;
+using System.Text;
+using System.Text.RegularExpressions;
+using Jibo.Cloud.Application.Abstractions;
+using Microsoft.Extensions.Logging;
+
+namespace Jibo.Cloud.Application.Services;
+
+/// <summary>
+/// Jibo TV (fork): "Hey Jibo, show me Alpha" plays a live channel on his face, "Hey Jibo, stop TV"
+/// switches it off, "what channels do you have" lists them. The channels live on the settings page
+/// (/jibo-settings); the converting and playing is done by the "tv" helper service
+/// (OPENJIBO_TV_URL, e.g. http://tv:8092). Off when OPENJIBO_TV_URL is not set.
+/// </summary>
+public sealed partial class JiboInteractionService
+{
+    internal const string JiboTvIntent = "jibo_tv";
+
+    private static readonly HttpClient TvHttp = new() { Timeout = TimeSpan.FromSeconds(5) };
+
+    private static readonly Regex TvPlayPattern = new(
+        @"\b(?:show(?:\s+me)?|put\s+on|play|watch|turn\s+on|switch\s+to|change\s+to|go\s+to|open)\s+(?<name>.+)$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    private static readonly Regex TvStopPattern = new(
+        @"\b(?:stop|turn\s+off|switch\s+off|close|end|exit|enough)\b.*\b(?:tv|television|telly|channel|stream|video)\b|" +
+        @"\bno\s+more\s+(?:tv|television)\b|\btv\s+off\b",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    private static readonly Regex TvListPattern = new(
+        @"\b(?:what|which|list)\b.*\b(?:tv\s+)?channels\b|\bjibo\s+tv\s+channels\b",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    // Words that don't help tell channels apart ("Alpha HD", "Star Channel", "Open TV").
+    private static readonly HashSet<string> TvFillerWords = new(StringComparer.Ordinal)
+    {
+        "the", "channel", "tv", "hd", "fhd", "uhd", "sd", "hevc", "gr", "greece", "greek", "live", "on", "me", "please", "now"
+    };
+
+    private static readonly Dictionary<string, string> TvNumberWords = new(StringComparer.Ordinal)
+    {
+        ["zero"] = "0", ["one"] = "1", ["two"] = "2", ["three"] = "3", ["four"] = "4", ["five"] = "5",
+        ["six"] = "6", ["seven"] = "7", ["eight"] = "8", ["nine"] = "9", ["ten"] = "10"
+    };
+
+    private static string? TvServiceUrl()
+    {
+        var raw = Environment.GetEnvironmentVariable("OPENJIBO_TV_URL")?.Trim().TrimEnd('/');
+        return string.IsNullOrEmpty(raw) || IsOffValue(raw) ? null : raw;
+    }
+
+    private static bool IsJiboTvConfigured() => TvServiceUrl() is not null;
+
+    internal static bool IsTvStopRequest(string lowered) =>
+        !string.IsNullOrWhiteSpace(lowered) && TvStopPattern.IsMatch(lowered);
+
+    internal static bool IsTvChannelListRequest(string lowered) =>
+        !string.IsNullOrWhiteSpace(lowered) && TvListPattern.IsMatch(lowered);
+
+    /// <summary>"alpha hd" / "Ant 1" / "ant one" → "alpha" / "ant1" / "ant1": lower case, no accents, filler words dropped.</summary>
+    internal static string NormalizeTvName(string text)
+    {
+        var decomposed = text.ToLowerInvariant().Normalize(NormalizationForm.FormD);
+        var plain = new StringBuilder();
+        foreach (var c in decomposed)
+            if (CharUnicodeInfo.GetUnicodeCategory(c) != UnicodeCategory.NonSpacingMark)
+                plain.Append(char.IsLetterOrDigit(c) ? c : ' ');
+        var words = plain.ToString()
+            .Split(' ', StringSplitOptions.RemoveEmptyEntries)
+            .Select(w => TvNumberWords.TryGetValue(w, out var digit) ? digit : w)
+            .Where(w => !TvFillerWords.Contains(w));
+        return string.Concat(words);
+    }
+
+    /// <summary>The ticked channel the request names, or null when it names none of them.</summary>
+    internal static TvChannelSetting? MatchTvChannel(string lowered, IEnumerable<TvChannelSetting> channels)
+    {
+        if (string.IsNullOrWhiteSpace(lowered)) return null;
+        var match = TvPlayPattern.Match(lowered.Trim().TrimEnd('.', '!', '?'));
+        if (!match.Success) return null;
+        var spoken = NormalizeTvName(match.Groups["name"].Value);
+        if (spoken.Length == 0) return null;
+
+        TvChannelSetting? best = null;
+        var bestLength = 0;
+        foreach (var channel in channels.Where(c => c.Enabled && !string.IsNullOrWhiteSpace(c.Url)))
+        {
+            var names = new[] { channel.Name }.Concat(channel.Aliases.Split(',', StringSplitOptions.RemoveEmptyEntries));
+            foreach (var name in names)
+            {
+                var key = NormalizeTvName(name);
+                if (key.Length == 0) continue;
+                if (spoken == key) return channel;
+                // "show me alpha please now" etc.: a longer spoken phrase that starts with the name.
+                if (key.Length >= 3 && spoken.StartsWith(key, StringComparison.Ordinal) && key.Length > bestLength)
+                {
+                    best = channel;
+                    bestLength = key.Length;
+                }
+            }
+        }
+
+        return best;
+    }
+
+    private async Task<JiboInteractionDecision?> TryBuildJiboTvDecisionAsync(string lowered, CancellationToken cancellationToken)
+    {
+        var serviceUrl = TvServiceUrl();
+        if (serviceUrl is null) return null;
+
+        if (IsTvStopRequest(lowered))
+        {
+            var ok = await CallTvServiceAsync(serviceUrl + "/stop", new { }, cancellationToken);
+            return TvDecision(ok ? "Okay, TV off." : "I couldn't reach my TV helper just now.", "Jibo TV\nOff");
+        }
+
+        var settings = JiboSettings.Load();
+        var enabled = settings.TvChannels.Where(c => c.Enabled && !string.IsNullOrWhiteSpace(c.Url)).ToList();
+
+        if (IsTvChannelListRequest(lowered))
+        {
+            if (enabled.Count == 0)
+                return TvDecision("I don't have any TV channels yet. Add them on my settings page.", "Jibo TV\nNo channels yet");
+            var names = enabled.Select(c => c.Name).ToList();
+            var spoken = names.Count <= 12
+                ? string.Join(", ", names.Take(names.Count - 1)) + (names.Count > 1 ? ", and " : string.Empty) + names[^1]
+                : string.Join(", ", names.Take(12)) + $", and {names.Count - 12} more";
+            return TvDecision($"I can show you {CleanSpeech(spoken)}. Just say, show me, and the channel name.",
+                "Jibo TV\n" + string.Join("\n", names.Take(10)));
+        }
+
+        var channel = MatchTvChannel(lowered, enabled);
+        if (channel is null) return null;
+
+        logger?.LogInformation("Jibo TV: starting {Channel}.", channel.Name);
+        var started = await CallTvServiceAsync(serviceUrl + "/play",
+            new { name = channel.Name, url = channel.Url, maxMinutes = settings.TvMaxMinutes }, cancellationToken);
+        return started
+            ? TvDecision($"Putting on {CleanSpeech(channel.Name)}. Give me about ten seconds.", $"Jibo TV\n{channel.Name}")
+            : TvDecision("My TV helper isn't answering right now.", "Jibo TV\nNot available");
+    }
+
+    private async Task<bool> CallTvServiceAsync(string url, object body, CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var response = await TvHttp.PostAsJsonAsync(url, body, cancellationToken);
+            return response.IsSuccessStatusCode;
+        }
+        catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            logger?.LogWarning("Jibo TV: helper not reachable ({Error}).", exception.GetType().Name);
+            return false;
+        }
+    }
+
+    private static JiboInteractionDecision TvDecision(string speech, string screen)
+    {
+        var decision = ChitchatStateMachine.BuildKnowledgeSearchResponseDecision(speech);
+        var payload = decision.SkillPayload is null
+            ? new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
+            : new Dictionary<string, object?>(decision.SkillPayload, StringComparer.OrdinalIgnoreCase);
+        payload[ScreenTextPayloadKey] = screen;
+        return decision with { IntentName = JiboTvIntent, SkillPayload = payload };
+    }
+}
+
+/// <summary>Reads an M3U / M3U8 channel playlist (the kind IPTV panels export) into name + address pairs.</summary>
+public static class TvPlaylist
+{
+    public static IReadOnlyList<TvChannelSetting> Parse(string text)
+    {
+        var channels = new List<TvChannelSetting>();
+        string? pendingName = null;
+        foreach (var rawLine in text.Split('\n'))
+        {
+            var line = rawLine.Trim();
+            if (line.StartsWith("#EXTINF", StringComparison.OrdinalIgnoreCase))
+            {
+                var comma = line.LastIndexOf(',');
+                pendingName = comma >= 0 ? line[(comma + 1)..].Trim() : null;
+            }
+            else if (line.Length > 0 && !line.StartsWith('#') &&
+                     Uri.TryCreate(line, UriKind.Absolute, out var uri) &&
+                     (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps))
+            {
+                var name = string.IsNullOrWhiteSpace(pendingName) ? uri.Segments.Length > 1 ? uri.Segments[1].Trim('/') : uri.Host : pendingName!;
+                channels.Add(new TvChannelSetting { Name = name[..Math.Min(name.Length, 60)], Url = line, Enabled = true });
+                pendingName = null;
+            }
+        }
+
+        return channels;
+    }
+}

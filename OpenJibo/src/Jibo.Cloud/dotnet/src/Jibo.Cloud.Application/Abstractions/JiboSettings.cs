@@ -10,6 +10,16 @@ public sealed class NewsFeedSetting
     public bool Enabled { get; set; }
 }
 
+/// <summary>One live TV channel for Jibo TV ("Hey Jibo, show me Alpha").</summary>
+public sealed class TvChannelSetting
+{
+    public string Name { get; set; } = string.Empty;
+    /// <summary>Other names the speech recogniser may hear, comma separated (e.g. "sky" for Skai).</summary>
+    public string Aliases { get; set; } = string.Empty;
+    public string Url { get; set; } = string.Empty;
+    public bool Enabled { get; set; } = true;
+}
+
 /// <summary>Settings changed from the home settings page (/jibo-settings).</summary>
 public sealed class JiboSettingsData
 {
@@ -17,6 +27,10 @@ public sealed class JiboSettingsData
     public int MaxHeadlines { get; set; } = 5;
     /// <summary>Show the original Greek headlines on Jibo's face while he reads them.</summary>
     public bool ShowGreekOnScreen { get; set; } = true;
+    /// <summary>Jibo TV channels. Kept only in the settings file, never in the code.</summary>
+    public List<TvChannelSetting> TvChannels { get; set; } = new();
+    /// <summary>Jibo TV switches itself off after this many minutes.</summary>
+    public int TvMaxMinutes { get; set; } = 120;
 }
 
 /// <summary>
@@ -82,6 +96,8 @@ public static class JiboSettings
                 if (!data.NewsFeeds.Any(f => string.Equals(f.Url, feed.Url, StringComparison.OrdinalIgnoreCase)))
                     data.NewsFeeds.Add(new NewsFeedSetting { Name = feed.Name, Url = feed.Url, Enabled = false });
             data.MaxHeadlines = Math.Clamp(data.MaxHeadlines, 1, 10);
+            data.TvChannels ??= new();
+            data.TvMaxMinutes = Math.Clamp(data.TvMaxMinutes, 5, 600);
             return data;
         }
     }

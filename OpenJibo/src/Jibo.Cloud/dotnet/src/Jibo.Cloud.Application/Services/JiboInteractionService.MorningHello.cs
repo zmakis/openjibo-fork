@@ -33,7 +33,7 @@ public sealed partial class JiboInteractionService
             decision.ReplyText.TrimStart().StartsWith('<')) return decision;
         if (decision.SkillPayload is { } payload && payload.Keys.Any(key => !PlainSpeechPayloadKeys.Contains(key)))
             return decision;
-        if (decision.IntentName is GreekNewsIntent or StatsIntent or HouseReportIntent) return decision;
+        if (decision.IntentName is GreekNewsIntent or StatsIntent or HouseReportIntent or JiboTvIntent) return decision;
 
         var messageType = turn.Attributes.TryGetValue("messageType", out var rawType) ? rawType?.ToString() : null;
         if (string.Equals(messageType, "TRIGGER", StringComparison.OrdinalIgnoreCase)) return decision;

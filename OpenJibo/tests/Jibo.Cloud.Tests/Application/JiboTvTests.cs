@@ -1,0 +1,80 @@
+using Jibo.Cloud.Application.Abstractions;
+using Jibo.Cloud.Application.Services;
+
+namespace Jibo.Cloud.Tests.Application;
+
+public sealed class JiboTvTests
+{
+    private static readonly TvChannelSetting[] Channels =
+    [
+        new() { Name = "Alpha HD", Url = "https://example.test/alpha/index.m3u8" },
+        new() { Name = "Open", Url = "https://example.test/open/index.m3u8" },
+        new() { Name = "Skai", Aliases = "sky, skye", Url = "https://example.test/skai/index.m3u8" },
+        new() { Name = "ANT1", Aliases = "antenna", Url = "https://example.test/ant1/index.m3u8" },
+        new() { Name = "Star Channel", Url = "https://example.test/star/index.m3u8" },
+        new() { Name = "Mega", Url = "https://example.test/mega/index.m3u8", Enabled = false }
+    ];
+
+    [Theory]
+    [InlineData("show me alpha", "Alpha HD")]
+    [InlineData("hey jibo, put on the alpha channel.", "Alpha HD")]
+    [InlineData("show me open", "Open")]
+    [InlineData("can you show me sky", "Skai")]
+    [InlineData("turn on ant one", "ANT1")]
+    [InlineData("show me antenna", "ANT1")]
+    [InlineData("switch to star", "Star Channel")]
+    [InlineData("watch star channel please", "Star Channel")]
+    public void MatchTvChannel_FindsTheNamedChannel(string text, string expected)
+    {
+        Assert.Equal(expected, JiboInteractionService.MatchTvChannel(text, Channels)?.Name);
+    }
+
+    [Theory]
+    [InlineData("show me a picture")]
+    [InlineData("play some music")]
+    [InlineData("turn on the lights")]
+    [InlineData("show me mega")] // not ticked
+    [InlineData("what time is it")]
+    public void MatchTvChannel_IgnoresOtherRequests(string text)
+    {
+        Assert.Null(JiboInteractionService.MatchTvChannel(text, Channels));
+    }
+
+    [Theory]
+    [InlineData("stop tv", true)]
+    [InlineData("hey jibo turn off the tv", true)]
+    [InlineData("stop the channel", true)]
+    [InlineData("no more tv", true)]
+    [InlineData("turn off the lights", false)]
+    [InlineData("stop", false)]
+    public void IsTvStopRequest_MatchesStopPhrases(string text, bool expected)
+    {
+        Assert.Equal(expected, JiboInteractionService.IsTvStopRequest(text));
+    }
+
+    [Theory]
+    [InlineData("what channels do you have", true)]
+    [InlineData("which tv channels can you show", true)]
+    [InlineData("what time is it", false)]
+    public void IsTvChannelListRequest_MatchesListPhrases(string text, bool expected)
+    {
+        Assert.Equal(expected, JiboInteractionService.IsTvChannelListRequest(text));
+    }
+
+    [Fact]
+    public void Playlist_ReadsNamesAndAddresses()
+    {
+        const string m3u = """
+            #EXTM3U
+            #EXTINF:-1 tvg-id="alpha" group-title="Greek",Alpha HD
+            https://example.test/alpha/index.m3u8
+            #EXTINF:-1,Open
+            http://example.test/open/index.m3u8
+            not a link
+            https://example.test/noname/index.m3u8
+            """;
+        var channels = TvPlaylist.Parse(m3u);
+        Assert.Equal(new[] { "Alpha HD", "Open", "noname" }, channels.Select(c => c.Name));
+        Assert.Equal("http://example.test/open/index.m3u8", channels[1].Url);
+    }
+}
