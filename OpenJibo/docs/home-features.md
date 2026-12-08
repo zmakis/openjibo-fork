@@ -76,6 +76,9 @@ the brain. Everything is opt-in or has a switch in `.env`. See `.env.example` fo
 - "Hey Jibo, show me Alpha" plays a live TV channel on his face; "Hey Jibo, stop TV" (or tapping
   his screen) stops it; "what channels do you have" lists them. It also stops by itself after the
   time set on the settings page (default 120 minutes).
+- While TV plays Jibo only answers TV commands ("stop", "stop TV", "show me ...", "show me the
+  channels"): his microphone hears the TV and can wake on it, so everything else is ignored instead of
+  answered over the TV. (The wake itself happens on the robot, so the sound may still dip briefly.)
 - Touch: "Hey Jibo, show me the channels" (or "Jibo TV", "TV menu") puts a grid of channel squares on
   his face; tap one to watch, tap the picture to go back to the grid, "✕ Close" to leave. An untouched
   grid closes after 2 minutes.

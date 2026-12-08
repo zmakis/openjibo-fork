@@ -47,6 +47,12 @@ public sealed partial class JiboInteractionService
                 perceived.SpeakerName ?? "-", string.Join(", ", perceived.PeoplePresentNames));
         RecordTalkForStats(turn);
 
+        // Jibo TV first: while TV plays, only TV commands are answered (the TV sound can wake him).
+        if (!string.Equals(messageType, "TRIGGER", StringComparison.OrdinalIgnoreCase) &&
+            !isSkillOwnedListen && IsJiboTvConfigured() &&
+            await TryBuildJiboTvDecisionAsync(lowered, cancellationToken) is { } tvDecision)
+            return tvDecision;
+
         if (!string.Equals(messageType, "TRIGGER", StringComparison.OrdinalIgnoreCase) &&
             !isSkillOwnedListen && IsStatsRequest(lowered))
             return BuildStatsDecision(lowered, referenceLocalTime);
@@ -62,11 +68,6 @@ public sealed partial class JiboInteractionService
         if (!string.Equals(messageType, "TRIGGER", StringComparison.OrdinalIgnoreCase) &&
             !isSkillOwnedListen && IsGreekNewsRequest(lowered))
             return await BuildGreekNewsDecisionAsync(cancellationToken);
-
-        if (!string.Equals(messageType, "TRIGGER", StringComparison.OrdinalIgnoreCase) &&
-            !isSkillOwnedListen && IsJiboTvConfigured() &&
-            await TryBuildJiboTvDecisionAsync(lowered, cancellationToken) is { } tvDecision)
-            return tvDecision;
 
         if (string.Equals(messageType, "TRIGGER", StringComparison.OrdinalIgnoreCase))
         {

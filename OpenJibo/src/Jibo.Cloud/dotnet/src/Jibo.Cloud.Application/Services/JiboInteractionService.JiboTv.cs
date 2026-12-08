@@ -18,6 +18,12 @@ public sealed partial class JiboInteractionService
     internal const string JiboTvIntent = "jibo_tv";
 
     private static readonly HttpClient TvHttp = new() { Timeout = TimeSpan.FromSeconds(5) };
+    private static readonly HttpClient TvStatusHttp = new() { Timeout = TimeSpan.FromMilliseconds(800) };
+
+    // "Hey Jibo, stop" while the TV plays.
+    private static readonly Regex TvPlainStopPattern = new(
+        @"^\s*(?:hey\s+)?(?:jibo[\s,]+)?(?:stop|stop\s+it|stop\s+that|enough|quiet|be\s+quiet|shut\s+up|turn\s+it\s+off|that'?s\s+enough)(?:\s+(?:please|now|jibo))*\s*[.!]?\s*$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     private static readonly Regex TvPlayPattern = new(
         @"\b(?:show(?:\s+me)?|put\s+on|play|watch|turn\s+on|switch\s+to|change\s+to|go\s+to|open)\s+(?<name>.+)$",
@@ -62,6 +68,24 @@ public sealed partial class JiboInteractionService
 
     internal static bool IsTvGridRequest(string lowered) =>
         !string.IsNullOrWhiteSpace(lowered) && TvGridPattern.IsMatch(lowered);
+
+    internal static bool IsTvPlainStopRequest(string lowered) =>
+        !string.IsNullOrWhiteSpace(lowered) && TvPlainStopPattern.IsMatch(lowered);
+
+    private static async Task<bool> IsTvPlayingAsync(string serviceUrl, CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var document = System.Text.Json.JsonDocument.Parse(
+                await TvStatusHttp.GetStringAsync(serviceUrl + "/status", cancellationToken));
+            return document.RootElement.TryGetProperty("playing", out var playing) &&
+                   playing.ValueKind == System.Text.Json.JsonValueKind.String;
+        }
+        catch (Exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            return false;
+        }
+    }
 
     internal static bool IsTvChannelListRequest(string lowered) =>
         !string.IsNullOrWhiteSpace(lowered) && TvListPattern.IsMatch(lowered);
@@ -150,7 +174,21 @@ public sealed partial class JiboInteractionService
         }
 
         var channel = MatchTvChannel(lowered, enabled);
-        if (channel is null) return null;
+        if (channel is null)
+        {
+            // Not a TV command. While TV plays, Jibo's microphone hears the TV and can wake on it,
+            // so anything else is ignored (no answer over the TV) except a plain "stop".
+            if (!await IsTvPlayingAsync(serviceUrl, cancellationToken)) return null;
+            if (IsTvPlainStopRequest(lowered))
+            {
+                await CallTvServiceAsync(serviceUrl + "/stop", new { }, cancellationToken);
+                return TvDecision("Okay, TV off.", "Jibo TV\nOff");
+            }
+
+            logger?.LogInformation("Jibo TV: ignored while TV plays: \"{Heard}\".",
+                lowered.Length > 80 ? lowered[..80] : lowered);
+            return BuildTriggerIgnoredDecision() with { IntentName = "tv_ignored" };
+        }
 
         logger?.LogInformation("Jibo TV: starting {Channel}.", channel.Name);
         var started = await CallTvServiceAsync(serviceUrl + "/play",

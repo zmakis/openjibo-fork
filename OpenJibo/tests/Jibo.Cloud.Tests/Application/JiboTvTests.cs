@@ -53,6 +53,18 @@ public sealed class JiboTvTests
     }
 
     [Theory]
+    [InlineData("stop", true)]
+    [InlineData("hey jibo, stop.", true)]
+    [InlineData("stop it please", true)]
+    [InlineData("that's enough", true)]
+    [InlineData("stop the music and tell me a joke", false)]
+    [InlineData("what is the weather", false)]
+    public void IsTvPlainStopRequest_MatchesPlainStop(string text, bool expected)
+    {
+        Assert.Equal(expected, JiboInteractionService.IsTvPlainStopRequest(text));
+    }
+
+    [Theory]
     [InlineData("what channels do you have", true)]
     [InlineData("which tv channels can you show", true)]
     [InlineData("what time is it", false)]
