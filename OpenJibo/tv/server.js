@@ -353,8 +353,7 @@ http.createServer((req, res) => {
       if (url.pathname === "/status") {
         let player = null;
         try { player = current ? await evaluateOnFace(PLAYER_STATE_SCRIPT) : null; } catch (e) { player = { error: e.message }; }
-        let keepAlive = null;
-        try { keepAlive = await evaluateOnFace(KEEPALIVE_SCRIPT); } catch (e) { keepAlive = { error: e.message }; }
+        const keepAlive = null;
         return send(res, 200, { playing: current ? current.name : null, since: current ? current.startedAt : null, player, keepAlive, converterLog: ffmpegLog.slice(-5) });
       }
       send(res, 404, { error: "not found" });
@@ -376,7 +375,10 @@ async function keepSoundAlive() {
     if (state && state.audioBytes > 0) keepSoundAlive.warned = false;
   } catch { /* Jibo off or booting: try again later */ }
 }
-setTimeout(keepSoundAlive, 3000);
-setInterval(keepSoundAlive, 30000);
+// Off by default: a sound that always plays stopped Jibo noticing when people finish talking.
+if (process.env.TV_KEEPALIVE === "true") {
+  setTimeout(keepSoundAlive, 3000);
+  setInterval(keepSoundAlive, 30000);
+}
 
 process.on("SIGTERM", async () => { await stop("shutting down"); if (tunnel) tunnel.kill(); process.exit(0); });
