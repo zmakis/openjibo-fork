@@ -1305,8 +1305,12 @@ public sealed class JiboInteractionServiceTests
 
         Assert.Equal(intent, decision.IntentName);
         Assert.Equal(mimId, decision.SkillPayload?["mim_id"]);
-        Assert.False(string.IsNullOrWhiteSpace(decision.ReplyText));
-        Assert.DoesNotMatch("<[^>]+>", decision.ReplyText);
+        // Some quips are animation-only (e.g. the mustache outside November: "<anim ...><break/>.</anim>"),
+        // so they may have no words, but then the ESML must still play an animation.
+        var esmlText = decision.SkillPayload?.TryGetValue("esml", out var rawEsml) == true ? rawEsml as string : null;
+        Assert.False(string.IsNullOrWhiteSpace(decision.ReplyText) && (esmlText is null || !esmlText.Contains("<anim")),
+            "A quip needs words or an animation.");
+        Assert.DoesNotMatch("<[^>]+>", decision.ReplyText ?? string.Empty);
         Assert.Equal(0, search.SearchCount);
         if (intent == "robot_tell_haiku")
         {
