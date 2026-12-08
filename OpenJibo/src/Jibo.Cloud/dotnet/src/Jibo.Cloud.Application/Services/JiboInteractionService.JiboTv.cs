@@ -173,6 +173,7 @@ public static class TvPlaylist
     {
         var channels = new List<TvChannelSetting>();
         string? pendingName = null;
+        var pendingAliases = string.Empty;
         foreach (var rawLine in text.Split('\n'))
         {
             var line = rawLine.Trim();
@@ -180,14 +181,18 @@ public static class TvPlaylist
             {
                 var comma = line.LastIndexOf(',');
                 pendingName = comma >= 0 ? line[(comma + 1)..].Trim() : null;
+                // Optional spoken alternatives: #EXTINF:-1 aliases="sky, skye",Skai
+                var aliases = Regex.Match(line, "aliases=\"([^\"]*)\"", RegexOptions.IgnoreCase);
+                pendingAliases = aliases.Success ? aliases.Groups[1].Value.Trim() : string.Empty;
             }
             else if (line.Length > 0 && !line.StartsWith('#') &&
                      Uri.TryCreate(line, UriKind.Absolute, out var uri) &&
                      (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps))
             {
                 var name = string.IsNullOrWhiteSpace(pendingName) ? uri.Segments.Length > 1 ? uri.Segments[1].Trim('/') : uri.Host : pendingName!;
-                channels.Add(new TvChannelSetting { Name = name[..Math.Min(name.Length, 60)], Url = line, Enabled = true });
+                channels.Add(new TvChannelSetting { Name = name[..Math.Min(name.Length, 60)], Aliases = pendingAliases, Url = line, Enabled = true });
                 pendingName = null;
+                pendingAliases = string.Empty;
             }
         }
 

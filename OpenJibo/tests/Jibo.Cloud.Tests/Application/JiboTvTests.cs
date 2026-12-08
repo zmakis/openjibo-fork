@@ -68,7 +68,7 @@ public sealed class JiboTvTests
             #EXTM3U
             #EXTINF:-1 tvg-id="alpha" group-title="Greek",Alpha HD
             https://example.test/alpha/index.m3u8
-            #EXTINF:-1,Open
+            #EXTINF:-1 aliases="open beyond, opn",Open
             http://example.test/open/index.m3u8
             not a link
             https://example.test/noname/index.m3u8
@@ -76,5 +76,7 @@ public sealed class JiboTvTests
         var channels = TvPlaylist.Parse(m3u);
         Assert.Equal(new[] { "Alpha HD", "Open", "noname" }, channels.Select(c => c.Name));
         Assert.Equal("http://example.test/open/index.m3u8", channels[1].Url);
+        Assert.Equal("open beyond, opn", channels[1].Aliases);
+        Assert.Equal(string.Empty, channels[0].Aliases);
     }
 }
