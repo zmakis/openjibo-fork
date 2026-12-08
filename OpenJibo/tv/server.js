@@ -27,6 +27,12 @@ const HEIGHT = +(process.env.TV_HEIGHT || 540);
 const BITRATE_K = +(process.env.TV_BITRATE_K || 1200);
 const DEFAULT_MAX_MIN = +(process.env.TV_MAX_MINUTES || 120);
 const TUNNEL_PORT = 9223;
+// "jibo" = TV sound goes straight to Jibo's media sound channel (aplay over SSH) and the picture plays
+// muted in Chrome (his old Chrome's own sound gets stuck after voice commands). "chrome" = Chrome plays it.
+const SOUND_MODE = (process.env.TV_SOUND || "jibo").trim().toLowerCase();
+const SOUND_DEVICE = (process.env.TV_SOUND_DEVICE || "MediaOut").trim();
+// Lip-sync nudge in ms: positive = sound later, negative = sound earlier.
+const SOUND_OFFSET_MS = +(process.env.TV_SOUND_OFFSET_MS || 0);
 const LIVE_DIR = "/tmp/live";
 const HLS_JS = require.resolve("hls.js/dist/hls.min.js");
 const KEY_SOURCE = "/ssh/id";
@@ -40,6 +46,7 @@ let watchTimer = null;
 let gridChannels = [];   // [{ name, url }] for the touch grid
 let gridMaxMinutes = 0;
 let gridTimer = null;
+let soundProcs = null;   // { decoder, ssh } while TV sound plays on Jibo
 
 const log = (...a) => console.log(new Date().toISOString(), ...a);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -121,11 +128,12 @@ async function evaluateOnFace(expression) {
 
 // The player put over Jibo's face. Written for Chrome 53 (ES5, no arrow functions).
 function playerScript(streamUrl, title) {
+  const muted = SOUND_MODE === "jibo" ? "true" : "false";
   return `(function(){
   var old=document.getElementById("jibotv"); if(old){ if(window.__jibotvHls){window.__jibotvHls.destroy();} old.parentNode.removeChild(old); }
   var box=document.createElement("div"); box.id="jibotv";
   box.style.cssText="position:fixed;left:0;top:0;width:1280px;height:720px;z-index:99999;background:#000";
-  var v=document.createElement("video"); v.autoplay=true;
+  var v=document.createElement("video"); v.autoplay=true; v.muted=${muted};
   v.style.cssText="width:1280px;height:720px;background:#000";
   var label=document.createElement("div"); label.textContent=${JSON.stringify(title)};
   label.style.cssText="position:absolute;left:0;right:0;top:300px;text-align:center;color:#fff;font:48px sans-serif";
@@ -153,6 +161,7 @@ function gridScript(names) {
   var title=document.createElement("div"); title.textContent="Jibo TV";
   title.style.cssText="color:#fff;font-size:40px;margin:0 0 18px 40px;font-weight:bold";
   g.appendChild(title);
+  var shownAt=Date.now();
   var send=function(path){ var x=new XMLHttpRequest(); x.open("POST", base+path); x.send(); };
   var tile=function(text, color, path){
     var t=document.createElement("div"); t.textContent=text;
@@ -160,7 +169,7 @@ function gridScript(names) {
     // Jibo's face page catches touches for its own gestures, so react to the finger itself
     // (touchend) and also to click (mouse); a finger that moved more than 25px was a scroll.
     var downY=0, done=0;
-    var fire=function(){ var now=Date.now(); if(now-done<800){return;} done=now; t.style.background="#4a5a8a"; send(path); };
+    var fire=function(){ var now=Date.now(); if(now-done<800||now-shownAt<700){return;} done=now; t.style.background="#4a5a8a"; send(path); };
     t.addEventListener("touchstart",function(e){ downY=e.touches[0].clientY; e.stopPropagation(); }, true);
     t.addEventListener("touchend",function(e){ var y=e.changedTouches[0].clientY; e.stopPropagation(); if(Math.abs(y-downY)<=25){ e.preventDefault(); fire(); } }, true);
     t.addEventListener("mousedown",function(e){ e.stopPropagation(); }, true);
@@ -245,6 +254,71 @@ async function waitForSegments(min, timeoutMs) {
   throw new Error("the channel took too long to start");
 }
 
+// ---------- TV sound straight to Jibo's speaker ----------
+
+function sshArgs(remoteCommand) {
+  return ["-T", "-i", KEY_COPY, "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
+    "-o", "UserKnownHostsFile=/tmp/known_hosts", "-o", "HostKeyAlgorithms=+ssh-rsa",
+    "-o", "PubkeyAcceptedAlgorithms=+ssh-rsa", `${JIBO_USER}@${JIBO_HOST}`, remoteCommand];
+}
+
+// Reads the same converted stream the picture uses (same live position: 3 pieces from the end,
+// like the player) and plays it on Jibo as raw 48 kHz mono, which his sound mixer uses natively.
+function startSound() {
+  stopSound();
+  if (!prepareKey()) { log("sound: no SSH key"); return; }
+  const filters = [];
+  if (SOUND_OFFSET_MS > 0) filters.push(`adelay=${SOUND_OFFSET_MS}`);
+  if (SOUND_OFFSET_MS < 0) filters.push(`atrim=start=${-SOUND_OFFSET_MS / 1000}`, "asetpts=PTS-STARTPTS");
+  const decoder = spawn("ffmpeg", [
+    "-hide_banner", "-loglevel", "error", "-re",
+    "-live_start_index", "-3", "-i", `http://127.0.0.1:${MEDIA_PORT}/live/index.m3u8`,
+    "-vn", ...(filters.length ? ["-af", filters.join(",")] : []),
+    "-ac", "1", "-ar", "48000", "-f", "s16le", "-"
+  ], { stdio: ["ignore", "pipe", "pipe"] });
+  const player = spawn("ssh", sshArgs(`aplay -q -D ${SOUND_DEVICE} -t raw -f S16_LE -r 48000 -c 1 --buffer-time=300000`),
+    { stdio: ["pipe", "ignore", "pipe"] });
+  decoder.stdout.pipe(player.stdin);
+  player.stdin.on("error", () => {});
+  let err = "";
+  decoder.stderr.on("data", d => { err = (err + d).slice(-300); });
+  player.stderr.on("data", d => { err = (err + d).slice(-300); });
+  const procs = { decoder, player };
+  const ended = who => () => {
+    if (soundProcs === procs) {
+      log(`sound: ${who} ended`, err.trim());
+      stopSound();
+      // Keep the sound going while the TV is still on (e.g. a hiccup in the stream).
+      if (current) setTimeout(() => { if (current && !soundProcs) startSound(); }, 2000);
+    }
+  };
+  decoder.on("exit", ended("decoder"));
+  player.on("exit", ended("aplay"));
+  soundProcs = procs;
+  log(`sound: playing on Jibo (${SOUND_DEVICE}, offset ${SOUND_OFFSET_MS} ms)`);
+}
+
+function stopSound() {
+  const procs = soundProcs;
+  soundProcs = null;
+  if (!procs) return;
+  try { procs.decoder.kill("SIGTERM"); } catch {}
+  try { procs.player.stdin.end(); procs.player.kill("SIGTERM"); } catch {}
+}
+
+// Waits until the picture is actually moving on Jibo, so the sound starts with it.
+async function waitForPicture(timeoutMs) {
+  const until = Date.now() + timeoutMs;
+  while (Date.now() < until) {
+    try {
+      const state = await evaluateOnFace(PLAYER_STATE_SCRIPT);
+      if (state && state.decoded > 0 && !state.paused) return true;
+    } catch {}
+    await sleep(500);
+  }
+  return false;
+}
+
 // ---------- play / stop ----------
 
 async function play(name, sourceUrl, maxMinutes) {
@@ -257,6 +331,10 @@ async function play(name, sourceUrl, maxMinutes) {
     await waitForSegments(3, 30000);
     await evaluateOnFace(playerScript(`${PUBLIC_BASE}/live/index.m3u8?t=${Date.now()}`, name));
     await hideGrid().catch(() => {});
+    if (SOUND_MODE === "jibo") {
+      await waitForPicture(20000);
+      if (current) startSound();
+    }
   } catch (e) {
     log("play failed:", e.message);
     await stop("start failed");
@@ -277,6 +355,7 @@ async function stop(reason) {
   if (current && current.stopTimer) clearTimeout(current.stopTimer);
   const was = current;
   current = null;
+  stopSound();
   const proc = ffmpeg;
   ffmpeg = null;
   if (proc && proc.exitCode === null) proc.kill("SIGTERM");

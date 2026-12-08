@@ -137,6 +137,9 @@ services:
       TV_HEIGHT: ${OPENJIBO_TV_HEIGHT:-540}
       TV_BITRATE_K: ${OPENJIBO_TV_BITRATE_K:-1200}
       TV_MAX_MINUTES: ${OPENJIBO_TV_MAX_MINUTES:-120}
+      # jibo = sound straight to Jibo's media channel (default); chrome = his Chrome plays it.
+      TV_SOUND: ${OPENJIBO_TV_SOUND:-jibo}
+      TV_SOUND_OFFSET_MS: ${OPENJIBO_TV_SOUND_OFFSET_MS:-0}
     ports:
       - "8091:8091"
     volumes:
