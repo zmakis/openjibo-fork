@@ -391,4 +391,77 @@ public sealed class HouseReportTests
 
         Assert.Equal(new[] { "Kitchen Fridge Light", "Kitchen Table" }, lights.Select(l => l.Name));
     }
+
+    private static readonly JiboInteractionService.HousePowerSettings PowerSettings =
+        new("sensor.server_room_ups1", "UPS 1", 50, 20, new HashSet<string>(["sensor.phone_battery_level"]));
+
+    private static string PowerJson(string status, string charge, string runtime, string meterBattery = "60") => $$$"""
+    [
+      {"entity_id":"sensor.server_room_ups1_status_data","state":"{{{status}}}","attributes":{}},
+      {"entity_id":"sensor.server_room_ups1_battery_charge","state":"{{{charge}}}","attributes":{"device_class":"battery","unit_of_measurement":"%"}},
+      {"entity_id":"sensor.server_room_ups1_battery_runtime","state":"{{{runtime}}}","attributes":{"device_class":"duration","unit_of_measurement":"s"}},
+      {"entity_id":"sensor.server_room_battery","state":"{{{meterBattery}}}","attributes":{"device_class":"battery","unit_of_measurement":"%","friendly_name":"Server room meter Battery"}},
+      {"entity_id":"sensor.phone_battery_level","state":"5","attributes":{"device_class":"battery","unit_of_measurement":"%","friendly_name":"Phone Battery level"}},
+      {"entity_id":"sensor.camera_battery","state":"unavailable","attributes":{"device_class":"battery","unit_of_measurement":"%","friendly_name":"Camera Battery"}}
+    ]
+    """;
+
+    [Fact]
+    public void PowerAlerts_UpsOnBatteryWithMinutesLeft()
+    {
+        var alerts = JiboInteractionService.ReadPowerAlerts(PowerJson("OB DISCHRG", "80", "750"), PowerSettings);
+
+        var ups = Assert.Single(alerts);
+        Assert.Equal("Warning, UPS 1 is on battery: 80 percent, about 13 minutes left.", ups.Speech);
+        Assert.Equal("! UPS 1 on battery: 80%, 13 min", ups.Screen);
+    }
+
+    [Fact]
+    public void PowerAlerts_UpsChargeBelow50OnMains()
+    {
+        var ups = Assert.Single(JiboInteractionService.ReadPowerAlerts(PowerJson("OL CHRG", "42", "1800"), PowerSettings));
+
+        Assert.Equal("Warning, UPS 1 battery is low: 42 percent, about 30 minutes left.", ups.Speech);
+    }
+
+    [Fact]
+    public void PowerAlerts_LowBatteryFlagIsSaid()
+    {
+        var ups = Assert.Single(JiboInteractionService.ReadPowerAlerts(PowerJson("OB LB", "9", "60"), PowerSettings));
+
+        Assert.Equal("Warning, UPS 1 is on battery and the battery is low: 9 percent, about 1 minute left.", ups.Speech);
+    }
+
+    [Theory]
+    [InlineData("OL", "100")]
+    [InlineData("OL CHRG", "50")]
+    [InlineData("unavailable", "unavailable")]
+    public void PowerAlerts_SilentWhenUpsIsFine(string status, string charge)
+    {
+        Assert.Empty(JiboInteractionService.ReadPowerAlerts(PowerJson(status, charge, "720"), PowerSettings));
+    }
+
+    [Fact]
+    public void PowerAlerts_LowSensorBatteriesSkipIgnoredAndUnavailable()
+    {
+        var alerts = JiboInteractionService.ReadPowerAlerts(PowerJson("OL", "100", "720", meterBattery: "15"), PowerSettings,
+            JiboInteractionService.ParseNameAliases("Server room meter=Server room sensor"));
+
+        var low = Assert.Single(alerts);
+        Assert.Equal("Low battery: Server room sensor 15 percent.", low.Speech);
+        Assert.Equal("! Low battery: Server room sensor 15%", low.Screen);
+    }
+
+    [Fact]
+    public void PowerAlerts_GoBeforeTheReportAfterTemperatureWarnings()
+    {
+        JiboInteractionService.HouseAlert[] alerts = [new("Warning, UPS 1 is on battery.", "! UPS 1 on battery")];
+        var warnings = JiboInteractionService.ReadHouseWarnings(WarningJson("31", "-16"), Limits);
+
+        var speech = JiboInteractionService.PrependWarningSpeech(warnings, JiboInteractionService.PrependAlertSpeech(alerts, "Report."));
+        var screen = JiboInteractionService.InsertWarningScreen(warnings, JiboInteractionService.InsertAlertScreen(alerts, "House\nLights on: 0 / 3"));
+
+        Assert.Equal("Warning, the server room is 31 degrees. Warning, UPS 1 is on battery. Report.", speech);
+        Assert.Equal("House\n! Server room: 31°C\n! UPS 1 on battery\nLights on: 0 / 3", screen);
+    }
 }

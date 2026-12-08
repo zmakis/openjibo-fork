@@ -138,11 +138,13 @@ public sealed partial class JiboInteractionService
                 IReadOnlyList<HouseLight> lights;
                 HouseTemperature temperature;
                 IReadOnlyList<HouseWarning> warnings;
+                IReadOnlyList<HouseAlert> alerts;
                 try
                 {
                     lights = ReadLightItems(json, areas, HomeAssistantNameAliases());
                     temperature = ReadTemperature(json, HomeAssistantInsideSensors());
                     warnings = ReadHouseWarnings(json, HouseWarningLimits());
+                    alerts = ReadPowerAlerts(json, HousePowerSettingsFromEnvironment(), HomeAssistantNameAliases());
                 }
                 catch (Exception exception) when (exception is JsonException or InvalidOperationException)
                 {
@@ -156,6 +158,8 @@ public sealed partial class JiboInteractionService
                     lights.Count(l => l.On), lights.Count, temperature.Inside, temperature.Target);
                 foreach (var warning in warnings)
                     logger?.LogWarning("House report: {Name} is {Value} (limit {Limit}).", warning.Name, warning.Value, warning.Limit);
+                foreach (var alert in alerts)
+                    logger?.LogWarning("House report: {Alert}", alert.Speech);
                 if (temperatureOnly)
                 {
                     speech = temperature.IsEmpty
@@ -166,9 +170,10 @@ public sealed partial class JiboInteractionService
                 else
                 {
                     speech = AppendLine(BuildLightsSpeech(lights), BuildTemperatureSpeech(temperature), " ");
-                    speech = PrependWarningSpeech(warnings, speech);
+                    // Order: temperature warnings, then UPS, then low batteries, then the report.
+                    speech = PrependWarningSpeech(warnings, PrependAlertSpeech(alerts, speech));
                     screen = AppendLine(BuildLightsScreen(lights), BuildTemperatureScreen(temperature), "\n");
-                    screen = InsertWarningScreen(warnings, screen);
+                    screen = InsertWarningScreen(warnings, InsertAlertScreen(alerts, screen));
                 }
             }
         }
