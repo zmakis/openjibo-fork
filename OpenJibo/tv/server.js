@@ -349,25 +349,31 @@ async function play(name, sourceUrl, maxMinutes) {
   log(`play: ${name}`);
   ffmpeg = startFfmpeg(sourceUrl);
   current = { name, startedAt: new Date().toISOString(), stopTimer: null };
+  const startedAs = current;
   try {
     await waitForSegments(3, 30000);
     await evaluateOnFace(playerScript(`${PUBLIC_BASE}/live/index.m3u8?t=${Date.now()}`, name));
     await hideGrid().catch(() => {});
     if (SOUND_MODE === "jibo") {
       await waitForPicture(20000);
-      if (current) startSound();
+      if (current === startedAs) startSound();
     }
   } catch (e) {
     log("play failed:", e.message);
-    await stop("start failed");
+    if (current === startedAs) await stop("start failed");
     throw e;
   }
+  if (current !== startedAs) return;   // another channel was picked meanwhile
   const minutes = maxMinutes > 0 ? maxMinutes : DEFAULT_MAX_MIN;
   current.stopTimer = setTimeout(() => stop("time limit").catch(() => {}), minutes * 60000);
   // If the player disappears (screen tapped, Jibo restarted), stop converting.
+  // Each check belongs to this channel only: a check still running from an earlier channel
+  // must not stop the next one.
+  const session = current;
   watchTimer = setInterval(async () => {
     try {
-      if (!(await evaluateOnFace(PRESENT_SCRIPT))) await stop("player closed on Jibo");
+      const present = await evaluateOnFace(PRESENT_SCRIPT);
+      if (!present && current === session) await stop("player closed on Jibo");
     } catch { /* Jibo busy or rebooting: check again next time */ }
   }, 20000);
 }
