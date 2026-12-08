@@ -79,6 +79,9 @@ the brain. Everything is opt-in or has a switch in `.env`. See `.env.example` fo
 - While TV plays Jibo only answers TV commands ("stop", "stop TV", "show me ...", "show me the
   channels"): his microphone hears the TV and can wake on it, so everything else is ignored instead of
   answered over the TV. (The wake itself happens on the robot, so the sound may still dip briefly.)
+- Sound: Jibo's old Chrome goes silent for good if opening its sound fails once (e.g. while he talks),
+  so the `tv` service keeps a tiny silent sound playing on his face page (put back after every restart).
+  If `/status` shows `keepAlive.audioBytes: 0`, restart Jibo once.
 - Touch: "Hey Jibo, show me the channels" (or "Jibo TV", "TV menu") puts a grid of channel squares on
   his face; tap one to watch, tap the picture to go back to the grid, "✕ Close" to leave. An untouched
   grid closes after 2 minutes.
