@@ -77,7 +77,8 @@ the brain. Everything is opt-in or has a switch in `.env`. See `.env.example` fo
   his screen) stops it; "what channels do you have" lists them. It also stops by itself after the
   time set on the settings page (default 120 minutes).
 - While TV plays Jibo only answers TV commands ("stop", "stop TV", "show me ...", "show me the
-  channels"): his microphone hears the TV and can wake on it, so everything else is ignored instead of
+  channels", and TV volume: "volume down", "louder", "volume 30 percent", "mute" - this changes only
+  his "Media Out" knob, so his own voice stays as loud): his microphone hears the TV and can wake on it, so everything else is ignored instead of
   answered over the TV. (The wake itself happens on the robot, so the sound may still dip briefly.)
 - Sound: Jibo's old Chrome goes silent after voice commands, so by default the `tv` service sends the
   TV sound straight to his media sound channel (`aplay -D MediaOut` over SSH) and the picture plays

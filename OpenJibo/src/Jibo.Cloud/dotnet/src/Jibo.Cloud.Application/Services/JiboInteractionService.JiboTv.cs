@@ -20,6 +20,10 @@ public sealed partial class JiboInteractionService
     private static readonly HttpClient TvHttp = new() { Timeout = TimeSpan.FromSeconds(5) };
     private static readonly HttpClient TvStatusHttp = new() { Timeout = TimeSpan.FromMilliseconds(800) };
 
+    private static readonly Regex TvVolumePattern = new(
+        @"\b(?:volume|louder|quieter|softer|mute|unmute|too\s+loud|too\s+quiet|can'?t\s+hear)\b",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
     // "Hey Jibo, stop" while the TV plays.
     private static readonly Regex TvPlainStopPattern = new(
         @"^\s*(?:hey\s+)?(?:jibo[\s,]+)?(?:stop|stop\s+it|stop\s+that|enough|quiet|be\s+quiet|shut\s+up|turn\s+it\s+off|that'?s\s+enough)(?:\s+(?:please|now|jibo))*\s*[.!]?\s*$",
@@ -71,6 +75,55 @@ public sealed partial class JiboInteractionService
 
     internal static bool IsTvPlainStopRequest(string lowered) =>
         !string.IsNullOrWhiteSpace(lowered) && TvPlainStopPattern.IsMatch(lowered);
+
+    /// <summary>
+    /// TV volume request → amixer change for Jibo's "Media Out" knob: "40%" (set), "10%+" / "10%-" (step).
+    /// Null when the words are not about volume.
+    /// </summary>
+    internal static string? ParseTvVolumeChange(string lowered)
+    {
+        if (string.IsNullOrWhiteSpace(lowered) || !TvVolumePattern.IsMatch(lowered)) return null;
+        if (Regex.IsMatch(lowered, @"\bunmute\b")) return "60%";
+        if (Regex.IsMatch(lowered, @"\bmute\b")) return "0%";
+        var number = Regex.Match(SpokenNumbersToDigits(lowered), @"\b(\d{1,3})\s*(?:%|percent)?");
+        if (number.Success && int.TryParse(number.Groups[1].Value, out var percent))
+            return $"{Math.Clamp(percent, 0, 100)}%";
+        if (Regex.IsMatch(lowered, @"\b(?:max|maximum|full)\b")) return "100%";
+        if (Regex.IsMatch(lowered, @"\b(?:louder|up|higher|increase|raise|too\s+quiet|can'?t\s+hear)\b")) return "15%+";
+        if (Regex.IsMatch(lowered, @"\b(?:quieter|softer|down|lower|decrease|reduce|too\s+loud)\b")) return "15%-";
+        return null;
+    }
+
+    private static readonly Dictionary<string, int> SpokenOnes = new(StringComparer.Ordinal)
+    {
+        ["zero"] = 0, ["one"] = 1, ["two"] = 2, ["three"] = 3, ["four"] = 4, ["five"] = 5, ["six"] = 6,
+        ["seven"] = 7, ["eight"] = 8, ["nine"] = 9, ["ten"] = 10, ["eleven"] = 11, ["twelve"] = 12,
+        ["fifteen"] = 15, ["twenty"] = 20, ["thirty"] = 30, ["forty"] = 40, ["fifty"] = 50, ["sixty"] = 60,
+        ["seventy"] = 70, ["eighty"] = 80, ["ninety"] = 90, ["hundred"] = 100
+    };
+
+    /// <summary>"twenty five percent" → "25 percent", "ten percent" → "10 percent".</summary>
+    internal static string SpokenNumbersToDigits(string text) =>
+        Regex.Replace(text,
+            @"\b(twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)[\s-]+(one|two|three|four|five|six|seven|eight|nine)\b|\b(zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred)\b",
+            m => m.Groups[1].Success
+                ? (SpokenOnes[m.Groups[1].Value] + SpokenOnes[m.Groups[2].Value]).ToString()
+                : SpokenOnes[m.Groups[3].Value].ToString());
+
+    private static async Task<string?> SetTvVolumeAsync(string serviceUrl, string change, CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var response = await TvHttp.PostAsJsonAsync(serviceUrl + "/volume", new { change }, cancellationToken);
+            if (!response.IsSuccessStatusCode) return null;
+            using var document = System.Text.Json.JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellationToken));
+            return document.RootElement.TryGetProperty("volume", out var volume) ? volume.GetString() : null;
+        }
+        catch (Exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            return null;
+        }
+    }
 
     private static async Task<bool> IsTvPlayingAsync(string serviceUrl, CancellationToken cancellationToken)
     {
@@ -179,6 +232,14 @@ public sealed partial class JiboInteractionService
             // Not a TV command. While TV plays, Jibo's microphone hears the TV and can wake on it,
             // so anything else is ignored (no answer over the TV) except a plain "stop".
             if (!await IsTvPlayingAsync(serviceUrl, cancellationToken)) return null;
+            if (ParseTvVolumeChange(lowered) is { } change)
+            {
+                var level = await SetTvVolumeAsync(serviceUrl, change, cancellationToken);
+                return level is null
+                    ? TvDecision("I couldn't change the TV volume.", "Jibo TV")
+                    : TvDecision($"Volume {level.TrimEnd('%')} percent.", $"Jibo TV\nVolume {level}");
+            }
+
             if (IsTvPlainStopRequest(lowered))
             {
                 await CallTvServiceAsync(serviceUrl + "/stop", new { }, cancellationToken);

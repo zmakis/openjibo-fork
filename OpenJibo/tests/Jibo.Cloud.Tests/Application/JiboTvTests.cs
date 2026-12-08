@@ -53,6 +53,23 @@ public sealed class JiboTvTests
     }
 
     [Theory]
+    [InlineData("turn volume down to ten percent", "10%")]
+    [InlineData("volume 30 percent", "30%")]
+    [InlineData("volume twenty five percent", "25%")]
+    [InlineData("set the volume to 45%", "45%")]
+    [InlineData("louder", "15%+")]
+    [InlineData("turn the volume up", "15%+")]
+    [InlineData("it's too loud", "15%-")]
+    [InlineData("volume down", "15%-")]
+    [InlineData("mute", "0%")]
+    [InlineData("unmute", "60%")]
+    [InlineData("what time is it", null)]
+    public void ParseTvVolumeChange_ReadsVolumeRequests(string text, string? expected)
+    {
+        Assert.Equal(expected, JiboInteractionService.ParseTvVolumeChange(text));
+    }
+
+    [Theory]
     [InlineData("stop", true)]
     [InlineData("hey jibo, stop.", true)]
     [InlineData("stop it please", true)]

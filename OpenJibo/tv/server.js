@@ -327,6 +327,20 @@ async function waitForPicture(timeoutMs) {
   return false;
 }
 
+// TV volume = Jibo's "Media Out" sound knob (card 2), so his own voice keeps its loudness.
+function setVolume(change) {
+  return new Promise((resolve, reject) => {
+    if (!prepareKey()) return reject(new Error("no SSH key"));
+    const arg = /^\d{1,3}%[+-]?$/.test(change) ? change : null;
+    if (!arg) return reject(new Error("bad volume"));
+    const proc = spawn("ssh", sshArgs(`amixer -c 2 sset 'Media Out' ${arg} | grep -o '\\[[0-9]*%\\]' | head -1`),
+      { stdio: ["ignore", "pipe", "pipe"] });
+    let out = "";
+    proc.stdout.on("data", d => { out += d; });
+    proc.on("exit", code => code === 0 ? resolve(out.replace(/[\[\]\s]/g, "")) : reject(new Error("amixer failed")));
+  });
+}
+
 // ---------- play / stop ----------
 
 async function play(name, sourceUrl, maxMinutes) {
@@ -438,6 +452,12 @@ http.createServer((req, res) => {
         await stop("opening the channel grid");
         await showGrid();
         return send(res, 200, { status: "grid", channels: gridChannels.length });
+      }
+      if (req.method === "POST" && url.pathname === "/volume") {
+        const { change } = JSON.parse(body || "{}");
+        const level = await setVolume(String(change || ""));
+        log(`volume: ${change} -> ${level}`);
+        return send(res, 200, { volume: level });
       }
       if (req.method === "POST" && url.pathname === "/stop") {
         await stop("asked to stop");
