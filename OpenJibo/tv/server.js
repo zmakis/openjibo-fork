@@ -133,7 +133,8 @@ function playerScript(streamUrl, title) {
   v.addEventListener("playing", function(){ label.style.display="none"; });
   var stop=function(){ if(window.__jibotvHls){window.__jibotvHls.destroy(); window.__jibotvHls=null;} if(box.parentNode){box.parentNode.removeChild(box);}
     var x=new XMLHttpRequest(); x.open("POST", ${JSON.stringify(PUBLIC_BASE + "/tap/back")}); x.send(); };
-  box.addEventListener("click", stop);
+  var stopped=false; var stopOnce=function(e){ if(e){e.stopPropagation();} if(stopped){return;} stopped=true; stop(); };
+  box.addEventListener("touchend", stopOnce, true); box.addEventListener("click", stopOnce, true);
   var start=function(){ var h=new Hls({liveSyncDurationCount:3}); window.__jibotvHls=h;
     h.on(Hls.Events.ERROR,function(e,d){ if(d.fatal){ if(d.type==="networkError"){h.startLoad();} else if(d.type==="mediaError"){h.recoverMediaError();} } });
     h.loadSource(${JSON.stringify(streamUrl)}); h.attachMedia(v); };
@@ -156,8 +157,14 @@ function gridScript(names) {
   var tile=function(text, color, path){
     var t=document.createElement("div"); t.textContent=text;
     t.style.cssText="display:inline-block;vertical-align:top;width:280px;height:120px;margin:0 0 20px 32px;border-radius:18px;background:"+color+";color:#fff;font-size:34px;line-height:120px;text-align:center;overflow:hidden;white-space:nowrap;text-overflow:ellipsis";
-    var downY=0; t.addEventListener("touchstart",function(e){downY=e.touches[0].clientY;});
-    t.addEventListener("click",function(e){ if(Math.abs((e.clientY||downY)-downY)>20){return;} t.style.background="#4a5a8a"; send(path); });
+    // Jibo's face page catches touches for its own gestures, so react to the finger itself
+    // (touchend) and also to click (mouse); a finger that moved more than 25px was a scroll.
+    var downY=0, done=0;
+    var fire=function(){ var now=Date.now(); if(now-done<800){return;} done=now; t.style.background="#4a5a8a"; send(path); };
+    t.addEventListener("touchstart",function(e){ downY=e.touches[0].clientY; e.stopPropagation(); }, true);
+    t.addEventListener("touchend",function(e){ var y=e.changedTouches[0].clientY; e.stopPropagation(); if(Math.abs(y-downY)<=25){ e.preventDefault(); fire(); } }, true);
+    t.addEventListener("mousedown",function(e){ e.stopPropagation(); }, true);
+    t.addEventListener("click",function(e){ e.stopPropagation(); fire(); }, true);
     g.appendChild(t); };
   tile("\u2715 Close", "#7a2a2a", "/tap/close");
   for(var i=0;i<names.length;i++){ tile(names[i], "#24345e", "/tap/play/"+i); }
