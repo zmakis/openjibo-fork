@@ -37,6 +37,9 @@ let ffmpegLog = [];
 let tunnel = null;
 let current = null; // { name, startedAt, stopTimer }
 let watchTimer = null;
+let gridChannels = [];   // [{ name, url }] for the touch grid
+let gridMaxMinutes = 0;
+let gridTimer = null;
 
 const log = (...a) => console.log(new Date().toISOString(), ...a);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -128,14 +131,55 @@ function playerScript(streamUrl, title) {
   label.style.cssText="position:absolute;left:0;right:0;top:300px;text-align:center;color:#fff;font:48px sans-serif";
   box.appendChild(v); box.appendChild(label); document.body.appendChild(box);
   v.addEventListener("playing", function(){ label.style.display="none"; });
-  var stop=function(){ if(window.__jibotvHls){window.__jibotvHls.destroy(); window.__jibotvHls=null;} if(box.parentNode){box.parentNode.removeChild(box);} };
-  box.addEventListener("click", stop); box.addEventListener("touchstart", stop);
+  var stop=function(){ if(window.__jibotvHls){window.__jibotvHls.destroy(); window.__jibotvHls=null;} if(box.parentNode){box.parentNode.removeChild(box);}
+    var x=new XMLHttpRequest(); x.open("POST", ${JSON.stringify(PUBLIC_BASE + "/tap/back")}); x.send(); };
+  box.addEventListener("click", stop);
   var start=function(){ var h=new Hls({liveSyncDurationCount:3}); window.__jibotvHls=h;
     h.on(Hls.Events.ERROR,function(e,d){ if(d.fatal){ if(d.type==="networkError"){h.startLoad();} else if(d.type==="mediaError"){h.recoverMediaError();} } });
     h.loadSource(${JSON.stringify(streamUrl)}); h.attachMedia(v); };
   if(window.Hls){ start(); } else { var s=document.createElement("script"); s.src=${JSON.stringify(PUBLIC_BASE + "/hls.min.js")}; s.onload=start; document.head.appendChild(s); }
   return "playing";
 })()`;
+}
+
+// Touch grid of channel squares. Tapping one asks this service (media port) to play it.
+function gridScript(names) {
+  return `(function(){
+  var old=document.getElementById("jibotvgrid"); if(old){old.parentNode.removeChild(old);}
+  var names=${JSON.stringify(names)}; var base=${JSON.stringify(PUBLIC_BASE)};
+  var g=document.createElement("div"); g.id="jibotvgrid";
+  g.style.cssText="position:fixed;left:0;top:0;width:1280px;height:720px;z-index:99998;background:#0b1020;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:24px 0 40px 0;box-sizing:border-box;font-family:sans-serif";
+  var title=document.createElement("div"); title.textContent="Jibo TV";
+  title.style.cssText="color:#fff;font-size:40px;margin:0 0 18px 40px;font-weight:bold";
+  g.appendChild(title);
+  var send=function(path){ var x=new XMLHttpRequest(); x.open("POST", base+path); x.send(); };
+  var tile=function(text, color, path){
+    var t=document.createElement("div"); t.textContent=text;
+    t.style.cssText="display:inline-block;vertical-align:top;width:280px;height:120px;margin:0 0 20px 32px;border-radius:18px;background:"+color+";color:#fff;font-size:34px;line-height:120px;text-align:center;overflow:hidden;white-space:nowrap;text-overflow:ellipsis";
+    var downY=0; t.addEventListener("touchstart",function(e){downY=e.touches[0].clientY;});
+    t.addEventListener("click",function(e){ if(Math.abs((e.clientY||downY)-downY)>20){return;} t.style.background="#4a5a8a"; send(path); });
+    g.appendChild(t); };
+  tile("\u2715 Close", "#7a2a2a", "/tap/close");
+  for(var i=0;i<names.length;i++){ tile(names[i], "#24345e", "/tap/play/"+i); }
+  document.body.appendChild(g);
+  return "grid";
+})()`;
+}
+
+const REMOVE_GRID_SCRIPT = `(function(){var g=document.getElementById("jibotvgrid");if(g&&g.parentNode){g.parentNode.removeChild(g);return "removed";}return "none";})()`;
+
+async function showGrid() {
+  if (!PUBLIC_BASE) throw new Error("TV_PUBLIC_BASE is not set");
+  if (gridChannels.length === 0) throw new Error("no channels");
+  await evaluateOnFace(gridScript(gridChannels.map(c => c.name)));
+  if (gridTimer) clearTimeout(gridTimer);
+  // Close an untouched grid after 2 minutes.
+  gridTimer = setTimeout(() => { if (!current) hideGrid().catch(() => {}); }, 120000);
+}
+
+async function hideGrid() {
+  if (gridTimer) { clearTimeout(gridTimer); gridTimer = null; }
+  await evaluateOnFace(REMOVE_GRID_SCRIPT);
 }
 
 const REMOVE_SCRIPT = `(function(){var b=document.getElementById("jibotv");if(window.__jibotvHls){window.__jibotvHls.destroy();window.__jibotvHls=null;}if(b&&b.parentNode){b.parentNode.removeChild(b);return "removed";}return "none";})()`;
@@ -197,6 +241,7 @@ async function play(name, sourceUrl, maxMinutes) {
   try {
     await waitForSegments(3, 30000);
     await evaluateOnFace(playerScript(`${PUBLIC_BASE}/live/index.m3u8?t=${Date.now()}`, name));
+    await hideGrid().catch(() => {});
   } catch (e) {
     log("play failed:", e.message);
     await stop("start failed");
@@ -236,6 +281,26 @@ function send(res, code, body, type) {
 // Media for Jibo: the converted stream and the player library.
 http.createServer((req, res) => {
   const url = new URL(req.url, "http://x");
+  // Taps from the grid / player on Jibo's face. Only channels already sent by the API can be played.
+  if (req.method === "POST" && url.pathname.startsWith("/tap/")) {
+    const tap = url.pathname.slice(5);
+    send(res, 202, { ok: true });
+    (async () => {
+      const pick = tap.match(/^play\/(\d+)$/);
+      if (pick && gridChannels[+pick[1]]) {
+        if (gridTimer) { clearTimeout(gridTimer); gridTimer = null; }
+        const c = gridChannels[+pick[1]];
+        await play(c.name, c.url, gridMaxMinutes);
+      } else if (tap === "back") {
+        await stop("tapped");
+        if (gridChannels.length) await showGrid();
+      } else if (tap === "close") {
+        await stop("closed");
+        await hideGrid();
+      }
+    })().catch(e => log("tap failed:", e.message));
+    return;
+  }
   if (url.pathname === "/hls.min.js") return send(res, 200, fs.readFileSync(HLS_JS), "application/javascript");
   const m = url.pathname.match(/^\/live\/([\w.-]+)$/);
   if (m) {
@@ -262,8 +327,19 @@ http.createServer((req, res) => {
         play(String(name || "TV"), source, +maxMinutes || 0).catch(() => {});
         return;
       }
+      if (req.method === "POST" && url.pathname === "/grid") {
+        const { channels, maxMinutes } = JSON.parse(body || "{}");
+        gridChannels = (Array.isArray(channels) ? channels : [])
+          .filter(c => c && c.name && /^https?:\/\//i.test(c.url || ""))
+          .map(c => ({ name: String(c.name).slice(0, 40), url: c.url }));
+        gridMaxMinutes = +maxMinutes || 0;
+        await stop("opening the channel grid");
+        await showGrid();
+        return send(res, 200, { status: "grid", channels: gridChannels.length });
+      }
       if (req.method === "POST" && url.pathname === "/stop") {
         await stop("asked to stop");
+        await hideGrid().catch(() => {});
         return send(res, 200, { status: "stopped" });
       }
       if (url.pathname === "/status")

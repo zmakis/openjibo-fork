@@ -32,6 +32,11 @@ public sealed partial class JiboInteractionService
         @"\b(?:what|which|list)\b.*\b(?:tv\s+)?channels\b|\bjibo\s+tv\s+channels\b",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
+    private static readonly Regex TvGridPattern = new(
+        @"\b(?:show|open|bring\s+up)\s+(?:me\s+)?(?:the\s+)?(?:tv\s+)?(?:channels|channel\s+list|tv\s+menu|tv\s+guide)\b|" +
+        @"\btv\s+(?:menu|guide)\b|^\s*(?:hey\s+)?(?:jibo[\s,]+)?(?:jibo\s+)?tv\s*[.!?]?\s*$|\b(?:turn\s+on|open)\s+(?:the\s+)?(?:tv|television|jibo\s+tv)\s*[.!?]?\s*$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
     // Words that don't help tell channels apart ("Alpha HD", "Star Channel", "Open TV").
     private static readonly HashSet<string> TvFillerWords = new(StringComparer.Ordinal)
     {
@@ -54,6 +59,9 @@ public sealed partial class JiboInteractionService
 
     internal static bool IsTvStopRequest(string lowered) =>
         !string.IsNullOrWhiteSpace(lowered) && TvStopPattern.IsMatch(lowered);
+
+    internal static bool IsTvGridRequest(string lowered) =>
+        !string.IsNullOrWhiteSpace(lowered) && TvGridPattern.IsMatch(lowered);
 
     internal static bool IsTvChannelListRequest(string lowered) =>
         !string.IsNullOrWhiteSpace(lowered) && TvListPattern.IsMatch(lowered);
@@ -117,6 +125,17 @@ public sealed partial class JiboInteractionService
 
         var settings = JiboSettings.Load();
         var enabled = settings.TvChannels.Where(c => c.Enabled && !string.IsNullOrWhiteSpace(c.Url)).ToList();
+
+        if (IsTvGridRequest(lowered))
+        {
+            if (enabled.Count == 0)
+                return TvDecision("I don't have any TV channels yet. Add them on my settings page.", "Jibo TV\nNo channels yet");
+            var shown = await CallTvServiceAsync(serviceUrl + "/grid",
+                new { channels = enabled.Select(c => new { name = c.Name, url = c.Url }), maxMinutes = settings.TvMaxMinutes },
+                cancellationToken);
+            return TvDecision(shown ? "Here are my channels. Tap one to watch." : "My TV helper isn't answering right now.",
+                "Jibo TV");
+        }
 
         if (IsTvChannelListRequest(lowered))
         {

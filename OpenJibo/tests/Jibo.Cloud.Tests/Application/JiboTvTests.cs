@@ -61,6 +61,20 @@ public sealed class JiboTvTests
         Assert.Equal(expected, JiboInteractionService.IsTvChannelListRequest(text));
     }
 
+    [Theory]
+    [InlineData("show me the channels", true)]
+    [InlineData("hey jibo, tv", true)]
+    [InlineData("jibo tv", true)]
+    [InlineData("open the tv menu", true)]
+    [InlineData("turn on the tv", true)]
+    [InlineData("show me alpha", false)]
+    [InlineData("stop tv", false)]
+    [InlineData("turn on the tv in the kitchen", false)]
+    public void IsTvGridRequest_MatchesMenuPhrases(string text, bool expected)
+    {
+        Assert.Equal(expected, JiboInteractionService.IsTvGridRequest(text));
+    }
+
     [Fact]
     public void Playlist_ReadsNamesAndAddresses()
     {

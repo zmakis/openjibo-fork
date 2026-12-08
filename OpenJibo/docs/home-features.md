@@ -76,6 +76,9 @@ the brain. Everything is opt-in or has a switch in `.env`. See `.env.example` fo
 - "Hey Jibo, show me Alpha" plays a live TV channel on his face; "Hey Jibo, stop TV" (or tapping
   his screen) stops it; "what channels do you have" lists them. It also stops by itself after the
   time set on the settings page (default 120 minutes).
+- Touch: "Hey Jibo, show me the channels" (or "Jibo TV", "TV menu") puts a grid of channel squares on
+  his face; tap one to watch, tap the picture to go back to the grid, "✕ Close" to leave. An untouched
+  grid closes after 2 minutes.
 - How it works: Jibo's face is an Electron (Chrome 53) page. It plays H.264 but not H.265, and it
   rejects modern https certificates. So the `tv` service converts the one channel being watched
   with ffmpeg (H.264, 540p, ~1.2 Mbit/s, plain http HLS on port 8091) and, through an SSH tunnel to
