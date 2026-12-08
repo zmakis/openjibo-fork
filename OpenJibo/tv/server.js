@@ -184,6 +184,8 @@ async function hideGrid() {
 
 const REMOVE_SCRIPT = `(function(){var b=document.getElementById("jibotv");if(window.__jibotvHls){window.__jibotvHls.destroy();window.__jibotvHls=null;}if(b&&b.parentNode){b.parentNode.removeChild(b);return "removed";}return "none";})()`;
 const PRESENT_SCRIPT = `!!document.getElementById("jibotv")`;
+// What the player on Jibo's face is doing (shown by GET /status).
+const PLAYER_STATE_SCRIPT = `(function(){var v=document.querySelector("#jibotv video");if(!v)return null;return {muted:v.muted,volume:v.volume,paused:v.paused,time:Math.round(v.currentTime),audioBytes:v.webkitAudioDecodedByteCount,videoBytes:v.webkitVideoDecodedByteCount,dropped:v.webkitDroppedFrameCount,decoded:v.webkitDecodedFrameCount};})()`;
 
 // ---------- ffmpeg ----------
 
@@ -342,8 +344,11 @@ http.createServer((req, res) => {
         await hideGrid().catch(() => {});
         return send(res, 200, { status: "stopped" });
       }
-      if (url.pathname === "/status")
-        return send(res, 200, { playing: current ? current.name : null, since: current ? current.startedAt : null, converterLog: ffmpegLog.slice(-5) });
+      if (url.pathname === "/status") {
+        let player = null;
+        try { player = current ? await evaluateOnFace(PLAYER_STATE_SCRIPT) : null; } catch (e) { player = { error: e.message }; }
+        return send(res, 200, { playing: current ? current.name : null, since: current ? current.startedAt : null, player, converterLog: ffmpegLog.slice(-5) });
+      }
       send(res, 404, { error: "not found" });
     } catch (e) {
       send(res, 500, { error: e.message });
