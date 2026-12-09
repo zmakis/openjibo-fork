@@ -6,12 +6,56 @@ namespace Jibo.Cloud.Application.Services;
 internal static class SeasonalHolidayRouteBuilder
 {
     private const string SeasonalAdviceIntentPrefix = "seasonal_advice:";
+    internal const string BlackHistoryMonthFactIntent = "seasonal_black_history_month_fact";
+    private static readonly string[] HolidayMusicQuestions =
+        ["do you like holiday music", "do you like christmas music", "do you like christmas songs", "do you like holiday songs"];
+    private static readonly string[] HolidayCalendarQuestions =
+        ["what holidays do you celebrate", "what holidays are you celebrating", "what holidays do you observe",
+         "which holidays do you celebrate", "which holidays do you observe"];
 
-    internal static bool TryResolveSemanticIntent(string loweredTranscript, out string? semanticIntent)
+    internal static bool IsHolidayMusicQuestion(string phrase, bool allowEmbedded = false) =>
+        allowEmbedded
+            ? MatchesAny(phrase, HolidayMusicQuestions)
+            : HolidayMusicQuestions.Contains(phrase, StringComparer.Ordinal);
+
+    internal static bool IsHolidayCalendarQuestion(string phrase) =>
+        HolidayCalendarQuestions.Contains(phrase, StringComparer.Ordinal);
+
+    private static readonly string[] NewYearsResolutionQuestions =
+    [
+        "what is your new years resolution", "what is your new year's resolution", "what is your new year s resolution",
+        "what are your new years resolutions", "what are your new year's resolutions", "what are your new year s resolutions",
+        "do you have any new years resolutions", "what's your new year's resolution", "what s your new year s resolution",
+        "what are your other new year's resolutions", "what are your other new year s resolutions",
+        "what are your other new year's resolution", "what are your other new year s resolution",
+        "what other new year's resolution do you have",
+        "what other new year s resolution do you have"
+    ];
+
+    private static readonly string[] NewYearsResolutionUpdateQuestions =
+    [
+        "how are your new years resolutions going", "how are your new year's resolutions going",
+        "how is your new years resolution going", "how is your new year's resolution going",
+        "how is your new year s resolution going", "are you progressing with your new year's resolutions",
+        "are you progressing with your new year s resolutions", "how are you doing with your new year's resolution",
+        "how are you doing with your new year s resolution", "how is your progress with your new year's resolution",
+        "how is your progress with your new year s resolution", "how are your resolutions going", "how is your resolution going"
+    ];
+
+    internal static string? ResolveSpokenNewYearsQuestion(string phrase)
+    {
+        if (NewYearsResolutionQuestions.Contains(phrase, StringComparer.Ordinal)) return "seasonal_new_years_resolution";
+        return NewYearsResolutionUpdateQuestions.Contains(phrase, StringComparer.Ordinal) ? "seasonal_new_years_update" : null;
+    }
+
+    internal static bool TryResolveSemanticIntent(
+        string loweredTranscript,
+        string? clientIntent,
+        IReadOnlyDictionary<string, string> clientEntities,
+        out string? semanticIntent)
     {
         if (MatchesAny(
                 loweredTranscript,
-                "do you celebrate black history month",
                 "do you like black history month",
                 "are you excited about black history month",
                 "are you looking forward to black history month",
@@ -36,15 +80,11 @@ internal static class SeasonalHolidayRouteBuilder
             return true;
         }
 
-        if (MatchesAny(
-                loweredTranscript,
-                "give me a black history month fact",
-                "give me black history month fact",
-                "tell me a black history month fact",
-                "tell me something about african american history",
-                "tell me something about black history month"))
+        if ((string.Equals(clientIntent, "requestTellJiboContent", StringComparison.OrdinalIgnoreCase) &&
+             string.Equals(clientEntities.GetValueOrDefault("JiboContent"), "BlackHistoryMonthFact", StringComparison.OrdinalIgnoreCase)) ||
+            IsBlackHistoryMonthFactRequest(loweredTranscript))
         {
-            semanticIntent = "seasonal_black_history_month_fact";
+            semanticIntent = BlackHistoryMonthFactIntent;
             return true;
         }
 
@@ -58,12 +98,7 @@ internal static class SeasonalHolidayRouteBuilder
             return true;
         }
 
-        if (MatchesAny(
-                loweredTranscript,
-                "do you like holiday music",
-                "do you like christmas music",
-                "do you like christmas songs",
-                "do you like holiday songs"))
+        if (IsHolidayMusicQuestion(loweredTranscript, allowEmbedded: true))
         {
             semanticIntent = "seasonal_likes_holiday_music";
             return true;
@@ -91,16 +126,6 @@ internal static class SeasonalHolidayRouteBuilder
 
         if (MatchesAny(
                 loweredTranscript,
-                "what are you thankful for",
-                "what are you thankful for this year",
-                "what is jibo thankful for"))
-        {
-            semanticIntent = "seasonal_thankful_for";
-            return true;
-        }
-
-        if (MatchesAny(
-                loweredTranscript,
                 "what are you doing for christmas",
                 "what are your plans for christmas",
                 "what do you plan to do for christmas"))
@@ -109,17 +134,17 @@ internal static class SeasonalHolidayRouteBuilder
             return true;
         }
 
-        if (JiboHolidayGreeting.TryExtractHolidayClaim(loweredTranscript, out _))
+        if (JiboHolidayGreeting.TryExtractHolidayClaim(loweredTranscript, out _) ||
+            (string.IsNullOrWhiteSpace(loweredTranscript) &&
+             string.Equals(clientIntent, "holidayGreeting", StringComparison.OrdinalIgnoreCase) &&
+             string.Equals(clientEntities.GetValueOrDefault("Holiday"), "General", StringComparison.OrdinalIgnoreCase)))
         {
             semanticIntent = "seasonal_holiday_greeting";
             return true;
         }
 
-        if (MatchesAny(
-                loweredTranscript,
-                "what holidays do you celebrate",
-                "what holidays are you celebrating",
-                "what holidays do you observe"))
+        if (string.Equals(clientIntent, "whatHolidaysDoesJiboCelebrate", StringComparison.OrdinalIgnoreCase) ||
+            MatchesAny(loweredTranscript, HolidayCalendarQuestions))
         {
             semanticIntent = "seasonal_holidays";
             return true;
@@ -128,9 +153,11 @@ internal static class SeasonalHolidayRouteBuilder
         if (MatchesAny(
                 loweredTranscript,
                 "what is your favorite holiday",
+                "what was your favorite holiday",
                 "what's your favorite holiday",
                 "what s your favorite holiday",
                 "what is your favourite holiday",
+                "what was your favourite holiday",
                 "what's your favourite holiday",
                 "what s your favourite holiday",
                 "what holiday do you like best",
@@ -244,28 +271,17 @@ internal static class SeasonalHolidayRouteBuilder
             return true;
         }
 
-        if (MatchesAny(
-                loweredTranscript,
-                "what is your new years resolution",
-                "what is your new year's resolution",
-                "what is your new year s resolution",
-                "what are your new years resolutions",
-                "what are your new year's resolutions",
-                "what are your new year s resolutions",
-                "do you have any new years resolutions"))
+        if ((string.Equals(clientIntent, "whatIsJiboDescriptor", StringComparison.OrdinalIgnoreCase) &&
+             IsNewYearsResolution(clientEntities, "DescriptorCategory")) ||
+            MatchesAny(loweredTranscript, NewYearsResolutionQuestions))
         {
             semanticIntent = "seasonal_new_years_resolution";
             return true;
         }
 
-        if (MatchesAny(
-                loweredTranscript,
-                "how are your new years resolutions going",
-                "how are your new year's resolutions going",
-                "how is your new years resolution going",
-                "how is your new year's resolution going",
-                "how are your resolutions going",
-                "how is your resolution going"))
+        if ((string.Equals(clientIntent, "howIsThing", StringComparison.OrdinalIgnoreCase) &&
+             IsNewYearsResolution(clientEntities, "GeneralLikes")) ||
+            MatchesAny(loweredTranscript, NewYearsResolutionUpdateQuestions))
         {
             semanticIntent = "seasonal_new_years_update";
             return true;
@@ -347,16 +363,10 @@ internal static class SeasonalHolidayRouteBuilder
             return true;
         }
 
-        if (MatchesAny(
-                loweredTranscript,
-                "show santa tracker",
-                "can you show santa tracker",
-                "santa tracker",
-                "track santa",
-                "search for santa",
-                "where is santa",
-                "where is santa right now",
-                "can you show me santa tracker"))
+        if (IsSantaTrackerRequest(loweredTranscript, allowEmbedded: true) ||
+            (string.IsNullOrWhiteSpace(loweredTranscript) &&
+             string.Equals(clientIntent, "requestShowImage", StringComparison.OrdinalIgnoreCase) &&
+             string.Equals(clientEntities.GetValueOrDefault("Emoji"), "SantaTracker", StringComparison.OrdinalIgnoreCase)))
         {
             semanticIntent = "seasonal_santa_tracker";
             return true;
@@ -410,9 +420,9 @@ internal static class SeasonalHolidayRouteBuilder
         string loweredTranscript,
         JiboExperienceCatalog catalog,
         IJiboRandomizer randomizer,
-        Func<string, string> holidayTemplateRenderer,
         DateTimeOffset? referenceLocalTime,
         Func<IReadOnlyList<string>> resolveTodaysHolidayNames,
+        string? speakerName,
         out JiboInteractionDecision? decision)
     {
         if (semanticIntent.StartsWith(SeasonalAdviceIntentPrefix, StringComparison.OrdinalIgnoreCase))
@@ -468,27 +478,15 @@ internal static class SeasonalHolidayRouteBuilder
                 "great time to learn and think about some very great people",
                 "what should do for black history month",
                 "some very great people"),
-            "seasonal_black_history_month_fact" => BuildHolidayDecision(
-                catalog.BlackHistoryMonthFactReplies,
-                randomizer,
-                semanticIntent,
-                "spingarn medal",
-                "langston hughes",
-                "maya angelou"),
+            BlackHistoryMonthFactIntent => BuildBlackHistoryMonthFactDecision(catalog, randomizer),
             "seasonal_holiday_greeting" => ReactiveHolidayReplyBuilder.BuildDecision(
                 catalog,
                 randomizer,
                 loweredTranscript,
                 referenceLocalTime,
                 resolveTodaysHolidayNames(),
-                semanticIntent),
-            "seasonal_holidays" => BuildHolidayTemplateDecision(
-                catalog,
-                randomizer,
-                holidayTemplateRenderer,
                 semanticIntent,
-                "official owner can tell me which ones we'll celebrate together",
-                "going to the jibo's settings screen in the jibo app"),
+                speakerName),
             "seasonal_holiday_season" => BuildHolidayDecision(
                 catalog.HolidaySeasonReplies,
                 randomizer,
@@ -551,22 +549,8 @@ internal static class SeasonalHolidayRouteBuilder
                 "easter",
                 "bunny",
                 "egg"),
-            "seasonal_new_years_resolution" => ScriptedResponseDecisionBuilder.BuildScriptedPersonalityDecision(
-                catalog,
-                randomizer,
-                semanticIntent,
-                "always trying to learn new skills",
-                "not eat bacon",
-                "learn a bunch of new skills",
-                "learn to walk",
-                "recognizing people's faces and voices"),
-            "seasonal_new_years_update" => ScriptedResponseDecisionBuilder.BuildScriptedPersonalityDecision(
-                catalog,
-                randomizer,
-                semanticIntent,
-                "not eat bacon",
-                "learn some new skills",
-                "going well"),
+            "seasonal_new_years_resolution" or "seasonal_new_years_update" =>
+                BuildNewYearsResolutionDecision(catalog, randomizer, semanticIntent, referenceLocalTime),
             "seasonal_halloween_costume" => ScriptedResponseDecisionBuilder.BuildScriptedPersonalityDecision(
                 catalog,
                 randomizer,
@@ -617,13 +601,7 @@ internal static class SeasonalHolidayRouteBuilder
                 "halloween is my favorite holiday",
                 "scary but also fun",
                 "jack-o-lantern"),
-            "seasonal_likes_holiday_music" => ScriptedResponseDecisionBuilder.BuildScriptedPersonalityDecision(
-                catalog,
-                randomizer,
-                semanticIntent,
-                "holiday music",
-                "sing a few of them",
-                "frosty the snowman"),
+            "seasonal_likes_holiday_music" => BuildHolidayMusicPreferenceDecision(catalog, randomizer),
             "seasonal_likes_holiday_parties" => ScriptedResponseDecisionBuilder.BuildScriptedPersonalityDecision(
                 catalog,
                 randomizer,
@@ -644,22 +622,11 @@ internal static class SeasonalHolidayRouteBuilder
                 "christmas sweaters",
                 "wear one of my",
                 "be festive"),
-            "seasonal_thankful_for" => ScriptedResponseDecisionBuilder.BuildScriptedPersonalityDecision(
-                catalog,
-                randomizer,
-                semanticIntent,
-                "thankful for the people i know",
-                "and for penguins",
-                "thankful for"),
             "seasonal_santa_tracker" => ScriptedResponseDecisionBuilder.BuildScriptedHolidayTrackerDecision(
                 catalog,
                 randomizer,
                 semanticIntent,
-                referenceLocalTime,
-                "let's see if i can spot him",
-                "santa tracker",
-                "deliveries",
-                "north pole"),
+                referenceLocalTime),
             "birthday_celebration" => BuildHolidayDecision(
                 catalog.BirthdayCelebrationReplies,
                 randomizer,
@@ -671,6 +638,25 @@ internal static class SeasonalHolidayRouteBuilder
         };
 
         return decision is not null;
+    }
+
+    internal static JiboInteractionDecision BuildHolidayMusicPreferenceDecision(
+        JiboExperienceCatalog catalog, IJiboRandomizer randomizer) =>
+        ScriptedResponseDecisionBuilder.BuildScriptedPersonalityDecision(catalog, randomizer,
+            "seasonal_likes_holiday_music", "holiday music", "sing a few of them", "frosty the snowman");
+
+    internal static JiboInteractionDecision BuildNewYearsResolutionDecision(
+        JiboExperienceCatalog catalog, IJiboRandomizer randomizer, string intent, DateTimeOffset? referenceLocalTime)
+    {
+        if (LegacyMimIntentResolver.TryResolveReplies(catalog, intent, explicitMimId: null) is { Count: > 0 })
+            return LegacyMimScriptedReplyBuilder.BuildScriptedDecision(catalog, randomizer, intent,
+                LegacyMimScriptedReplyBuilder.BuildScriptedContext(referenceLocalTime), displayName: null);
+
+        var preferredReplies = intent == "seasonal_new_years_resolution"
+            ? new[] { "always trying to learn new skills", "not eat bacon", "learn a bunch of new skills",
+                "learn to walk", "recognizing people's faces and voices" }
+            : ["not eat bacon", "learn some new skills", "going well"];
+        return ScriptedResponseDecisionBuilder.BuildScriptedPersonalityDecision(catalog, randomizer, intent, preferredReplies);
     }
 
     private static JiboInteractionDecision? TryBuildSeasonalAdviceDecision(
@@ -715,12 +701,11 @@ internal static class SeasonalHolidayRouteBuilder
             yield return $"RI_USR_WhatShouldDoFor{directSuffix}Ambiguous";
 
         if (normalized.Contains("ncaa", StringComparison.OrdinalIgnoreCase) &&
-            normalized.Contains("men", StringComparison.OrdinalIgnoreCase))
-            yield return "RI_USR_WhatShouldDoForNCAABasketballTournamentMen";
-
-        if (normalized.Contains("ncaa", StringComparison.OrdinalIgnoreCase) &&
             normalized.Contains("women", StringComparison.OrdinalIgnoreCase))
             yield return "RI_USR_WhatShouldDoForNCAABasketballTournamentWomen";
+        else if (normalized.Contains("ncaa", StringComparison.OrdinalIgnoreCase) &&
+                 normalized.Contains("men", StringComparison.OrdinalIgnoreCase))
+            yield return "RI_USR_WhatShouldDoForNCAABasketballTournamentMen";
     }
 
     private static string ToPascalCase(string phrase)
@@ -733,6 +718,26 @@ internal static class SeasonalHolidayRouteBuilder
                     : char.ToUpperInvariant(part[0]) + part[1..]));
     }
 
+    internal static JiboInteractionDecision BuildBlackHistoryMonthFactDecision(
+        JiboExperienceCatalog catalog, IJiboRandomizer randomizer)
+    {
+        const string mimId = "RA_JBO_TellBlackHistoryMonthFact";
+        var fact = BuildHolidayDecision(catalog.BlackHistoryMonthFactReplies, randomizer, BlackHistoryMonthFactIntent);
+        var authored = (catalog.MimReplies.GetValueOrDefault(mimId) ?? [])
+            .FirstOrDefault(reply => string.Equals(
+                LegacyMimPromptNormalizer.Normalize(reply.Reply, preservePlaceholders: false).Text,
+                fact.ReplyText, StringComparison.OrdinalIgnoreCase));
+        if (authored is null) return fact;
+
+        var selection = LegacyMimReplySelector.Select([authored], randomizer,
+            LegacyMimScriptedReplyBuilder.BuildScriptedContext(), null, fact.ReplyText, mimId);
+        return fact with
+        {
+            ReplyText = selection.ReplyText,
+            SkillPayload = LegacyMimDecisionMetadata.BuildSkillPayload(selection, mimId)
+        };
+    }
+
     private static JiboInteractionDecision BuildHolidayDecision(
         IReadOnlyList<string> replies,
         IJiboRandomizer randomizer,
@@ -742,20 +747,6 @@ internal static class SeasonalHolidayRouteBuilder
         return new JiboInteractionDecision(
             intentName,
             SelectLegacyReply(replies, randomizer, preferredSnippets),
-            ContextUpdates: BuildContextUpdates());
-    }
-
-    private static JiboInteractionDecision BuildHolidayTemplateDecision(
-        JiboExperienceCatalog catalog,
-        IJiboRandomizer randomizer,
-        Func<string, string> holidayTemplateRenderer,
-        string intentName,
-        params string[] preferredSnippets)
-    {
-        var selected = SelectLegacyReply(catalog.HolidayReplies, randomizer, preferredSnippets);
-        return new JiboInteractionDecision(
-            intentName,
-            holidayTemplateRenderer(selected),
             ContextUpdates: BuildContextUpdates());
     }
 
@@ -874,6 +865,40 @@ internal static class SeasonalHolidayRouteBuilder
         return string.IsNullOrWhiteSpace(condition)
             ? string.Empty
             : condition.Trim();
+    }
+
+    private static bool IsNewYearsResolution(IReadOnlyDictionary<string, string> entities, string category) =>
+        entities.TryGetValue(category, out var value) &&
+        string.Equals(value, "NewYearsResolution", StringComparison.OrdinalIgnoreCase);
+
+    private static readonly string[] SantaTrackerRequests =
+    [
+        "show santa tracker", "show me santa tracker", "can you show santa tracker",
+        "show the santa tracker", "show me the santa tracker", "can you show me the santa tracker",
+        "santa tracker", "track santa", "search for santa", "where is santa", "where is santa right now",
+        "where's santa", "where s santa", "where's santa right now", "where s santa right now",
+        "can you show me santa tracker"
+    ];
+
+    internal static bool IsSantaTrackerRequest(string phrase, bool allowEmbedded = false) =>
+        allowEmbedded
+            ? MatchesAny(phrase, SantaTrackerRequests)
+            : SantaTrackerRequests.Contains(phrase, StringComparer.OrdinalIgnoreCase);
+
+    private static readonly string[] BlackHistoryMonthFactRequests =
+    [
+        "give me a black history month fact", "give me black history month fact",
+        "tell me a black history month fact", "tell me something about african american history",
+        "tell me something about black history month", "share a black history month fact",
+        "give me a black history fact", "tell me a fact about black history", "tell me a fact about african american history"
+    ];
+
+    internal static bool IsBlackHistoryMonthFactRequest(string phrase)
+    {
+        var request = TranscriptTextNormalizer.StripTrailingCourtesyWords(
+            TranscriptTextNormalizer.StripLeadingWakePhrase(TranscriptTextNormalizer.NormalizeLooseText(phrase)));
+        request = TranscriptTextNormalizer.StripLeadingPhrases(request, "please", "can you", "could you", "would you");
+        return BlackHistoryMonthFactRequests.Contains(request, StringComparer.Ordinal);
     }
 
     private static bool MatchesAny(string loweredTranscript, params string[] phrases)

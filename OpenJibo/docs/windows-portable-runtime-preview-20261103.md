@@ -16,39 +16,122 @@ ghcr.io/transcendent-software-llc/openjibo-runtime@sha256:e624e4b665c671270ce9ce
 
 ## Prepare and check
 
-Use the current trusted checkout with Python 3.9+, a GitHub CLI supporting
-attestation verification, PowerShell and Docker Desktop in Linux-container mode.
-The daemon needs at least 4 GiB RAM, the Windows host 1 GiB available RAM, and the
-prepared folder's filesystem 3 GiB free. These are current prerequisite checks,
-not a capacity or performance certification. Only canonical local named-pipe
-Docker contexts are accepted; a different machine's daemon cannot use this
-host's installation paths safely.
+On Windows x86-64, start Docker Desktop in Linux-container mode. Use PowerShell,
+Python 3.9 or later with the Windows Python launcher (`py`), and GitHub CLI with
+attestation verification support. The check needs at least 4 GiB RAM in Docker,
+1 GiB available on Windows, and 3 GiB free on the installation drive. Use a local
+Docker Desktop context.
 
-From `OpenJibo`, choose a fresh destination and an unused project/loopback port:
+Open PowerShell in the `OpenJibo` directory of a trusted, current checkout.
+The commands create a fresh installation folder under your Windows user profile
+and use loopback port 8099. Change the port before running this block if 8099 is
+already in use. Keep the same PowerShell window open for the next steps.
 
 ```powershell
-py -3 -I -B scripts/cloud/prepare-published-starter.py --channel preview --version runtime-preview-41768412801 --cpu-profile portable --destination C:\Jibo\transfer-preview
-py -3 -I -B scripts/cloud/launch-published-starter.py --directory C:\Jibo\transfer-preview --project openjibo-transfer-preview --port 8099
+. {
+    $previewChecked = $false
+    $previewPort = 8099
+    $previewProject = 'openjibo-preview-' + [guid]::NewGuid().ToString('N').Substring(0, 12)
+    $previewRoot = Join-Path $env:LOCALAPPDATA 'OpenJibo\Previews'
+    New-Item -ItemType Directory -Path $previewRoot -Force -ErrorAction Stop | Out-Null
+    $previewDir = Join-Path $previewRoot $previewProject
+    $previewArgs = @('--directory', $previewDir, '--project', $previewProject, '--port', "$previewPort")
+
+    $prepareResult = py -3 -I -B scripts/cloud/prepare-published-starter.py --channel preview --version runtime-preview-41768412801 --cpu-profile portable --destination $previewDir --download-with-gh
+    if ($LASTEXITCODE -ne 0) { throw 'Preview preparation failed. Read the error above.' }
+    $prepared = ($prepareResult -join "`n") | ConvertFrom-Json -ErrorAction Stop
+    if ($prepared.provenance_verified -ne $true -or $prepared.docker_started -ne $false) {
+        throw 'Expected verified provenance before checking the installation.'
+    }
+
+    $checkResult = py -3 -I -B scripts/cloud/launch-published-starter.py @previewArgs
+    if ($LASTEXITCODE -ne 0) { throw 'Preview preflight failed. Read the error above.' }
+    $checked = ($checkResult -join "`n") | ConvertFrom-Json -ErrorAction Stop
+    if ($checked.checked -ne $true -or $checked.docker_started -ne $false) {
+        throw 'Expected a successful preflight before starting the preview.'
+    }
+    $previewChecked = $true
+    $checked
+}
 ```
 
-Preparation verifies the exact archive and source-bound signature before
-extraction. The launch command above is read-only: it checks files, host/daemon
-resources, project conflicts and the port without creating `.env` or starting
-Docker. Curated prerequisite failures explain missing resources; arbitrary
-failure text remains redacted.
+Preparation verifies the pinned ZIP and its attestation before extraction.
+Preflight checks the host, installation files, Docker project, and loopback port.
+Read the README in the prepared folder before starting.
 
-Add `--start` only after that check passes. The launcher rechecks immediately,
-generates the private environment with the verified PowerShell script, pins the
-Compose image, disables Azure Speech for this local test profile, binds the API
-to loopback and waits for health. PowerShell's execution-policy option applies
-to that child process; machine-wide policy is unchanged. Windows file protection
-uses the installation directory's existing ACLs; the launcher does not configure
-ACLs or encrypt backups. Keep the directory private.
+## Start and verify
 
-The fresh-only launcher refuses an existing environment or project resources.
-Preserve them after a failed attempt. Use the original project/environment/files
-for normal stop/restart and recovery; do not delete keys or volumes to make a
-fresh-only check pass. Follow the [recovery guide](self-hosted-recovery.md).
+```powershell
+& {
+    if ($previewChecked -ne $true) { throw 'Complete Prepare and check in this window first.' }
+    py -3 -I -B scripts/cloud/launch-published-starter.py @previewArgs --start
+    if ($LASTEXITCODE -ne 0) { throw 'Startup failed. Keep the installation files and volumes.' }
+    Write-Output "Installation folder: $previewDir"
+    Write-Output "Open http://127.0.0.1:$previewPort/health on this computer."
+}
+```
+
+Expect `"health_passed": true` from the launcher and `"ok": true` at the health URL.
+Keep the original directory, project name, and port for later use. The launcher
+sets up the private environment, pins the image, and disables Azure Speech for
+this loopback test. The folder inherits Windows access controls. Keep the
+installation and backups private.
+
+## Stop and resume
+
+Run status, stop, and resume separately as needed. If you closed PowerShell,
+open it again in the checkout's `OpenJibo` directory and paste this first. Enter
+the exact installation folder and the original port when prompted.
+
+```powershell
+. {
+    $previewArgs = @()
+    $previewDir = Read-Host 'Original installation folder'
+    $previewPort = Read-Host 'Original loopback port'
+    $previewFolder = Get-Item -LiteralPath $previewDir -ErrorAction Stop
+    if (-not $previewFolder.PSIsContainer -or $previewPort -notmatch '^[0-9]{2,5}$') {
+        throw 'Enter the original preview folder and loopback port.'
+    }
+    $previewArgs = @('--directory', $previewFolder.FullName, '--project', $previewFolder.Name, '--port', $previewPort)
+}
+```
+
+```powershell
+py -3 -I -B scripts/cloud/launch-published-starter.py @previewArgs --status
+```
+
+```powershell
+py -3 -I -B scripts/cloud/launch-published-starter.py @previewArgs --stop
+```
+
+```powershell
+py -3 -I -B scripts/cloud/launch-published-starter.py @previewArgs --resume
+```
+
+After stopping, expect `"stopped": true` and `"running": false` for each service.
+Stop keeps the files and volumes. Resume requires a completed original
+migration and waits for the API to pass health again.
+[Capture a backup](self-hosted-recovery.md#capture) while PostgreSQL is running,
+then [verify and restore into a separate project](self-hosted-recovery.md#rehearse-recovery-into-a-separate-installation).
+Preserve files and volumes after a failed start. The fresh launcher refuses
+existing project resources.
+
+## Keep the ZIP and attestation
+
+The guided commands keep the prepared installation. If you also want the
+original ZIP and attestation for a later rehearsal, download them into a
+separate folder. Run this in the same PowerShell window:
+
+```powershell
+$downloads = Join-Path $previewRoot ($previewProject + '-release')
+New-Item -ItemType Directory -Path $downloads -ErrorAction Stop | Out-Null
+gh release download runtime-preview-41768412801 --repo transcendentsoftware-jd/JiboExperiments --dir $downloads --pattern starter-portable-preview.zip --pattern starter-portable-attestation.json
+if ($LASTEXITCODE -ne 0) { throw 'The release files could not be downloaded.' }
+```
+
+To rehearse from those retained files, use a new installation destination and
+pass the files to the same preparer with `--bundle` and `--attestation` in place of
+`--download-with-gh`.
 
 ## Recorded Windows acceptance
 
@@ -84,5 +167,11 @@ an environment. This is not a claim that every harness attempt passed first time
 All new Windows services are stopped with their private environment, volumes
 and backups retained. No physical Jibo or production cloud was changed. AVX2 on
 Windows, macOS/ARM/emulation, physical OOBE/repeat deployment and general
-version-pair upgrade compatibility remain separate gates. The units intended
-for physical testing are still awaiting delivery; preserve one as a reference.
+version-pair upgrade compatibility remain separate gates.
+
+The December 2 rehearsal used the GitHub CLI download path above. The public
+ZIP and attestation verified, and the pinned image passed fresh loopback health.
+Synthetic markers in both PostgreSQL databases and the API volume survived an
+API container replacement. The verified backup restored into a separate
+project with its own volumes, and both projects retained the markers after
+restart. Their services were stopped explicitly with backups and volumes retained.

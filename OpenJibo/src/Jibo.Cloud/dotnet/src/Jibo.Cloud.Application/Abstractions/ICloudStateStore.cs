@@ -90,6 +90,7 @@ public interface ICloudStateStore
     CloudSession? FindSessionByToken(string token);
     bool BindSessionToDevice(string sessionId, string deviceId);
     bool BindObservedIdentityToDevice(string observedDeviceId, string deviceId);
+    IReadOnlyList<string> GetLinkedObservedDeviceIds(string registeredDeviceId);
     bool ClearSessionDeviceBinding(string sessionId);
     /// <summary>
     /// Copies dialog-continuation metadata from other sessions that share this session's DeviceId
@@ -115,7 +116,7 @@ public interface ICloudStateStore
     TrustedServerAdmissionRecord RecordTrustedServerAdmission(TrustedServerRecord trustedServer, string action,
         string? actorDeviceId, string? actorFriendlyId, string? reason = null);
     TrustedServerRecord? FindTrustedServer(string canonicalHost);
-    IdentityGraphSnapshot GetIdentityGraph(string? loopId = null);
+    IdentityGraphSnapshot GetIdentityGraph(string? loopId = null, DeviceRegistration? scopedRobot = null);
     void RevokeIdentityGraphAnchor(string anchor);
 
     LoopMemberRecord AddLoopMember(string loopId, string? accountId, string? email, string? firstName,
@@ -167,5 +168,7 @@ public interface ICloudStateStore
     CalendarEventRecord UpsertCalendarEvent(CalendarEventRecord calendarEvent);
     IReadOnlyList<GreetingPresenceRecord> GetGreetingPresences(string? loopId = null);
     GreetingPresenceRecord UpsertGreetingPresence(GreetingPresenceRecord greetingPresence);
+    bool TryRecordBirthdayGreeting(GreetingPresenceRecord greetingPresence);
+    void RecordGreetingInteraction(GreetingPresenceRecord presence, DateTimeOffset windowStartUtc);
     void UpdateRobot(DeviceRegistration registration);
 }

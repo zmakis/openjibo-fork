@@ -36,22 +36,27 @@ def sha(raw): return hashlib.sha256(raw).hexdigest()
 
 def origin(value,allow_http,loopback=False):
     require(type(value) is str and 0<len(value)<=512 and value.isascii() and all(33<=ord(c)<=126 for c in value))
+    require(not any(delimiter in value for delimiter in ('?', '#', '\\')))
     parsed=urllib.parse.urlsplit(value)
-    require(parsed.scheme in ('http','https') and parsed.path in ('','/') and not parsed.query and not parsed.fragment)
+    require(parsed.scheme in ('http','https') and parsed.path in ('','/'))
     require(parsed.username is None and parsed.password is None and parsed.hostname)
+    require(re.fullmatch(r'(?:\[[^\]]+\]|[^:\[\]]+)(?::[0-9]+)?',parsed.netloc))
     hostname=parsed.hostname.lower(); port=parsed.port
     require('%' not in hostname)
     require(port is None or 1<=port<=65535)
     try:
         address=ipaddress.ip_address(hostname)
     except ValueError:
-        require(not re.fullmatch(r'[0-9.]+',hostname) and ':' not in hostname)
-        require(hostname!='localhost' or loopback)
+        require(not parsed.netloc.startswith('[') and not re.fullmatch(r'[0-9.]+',hostname) and ':' not in hostname)
+        is_loopback=hostname=='localhost' or hostname.endswith('.localhost')
+        require(not is_loopback or loopback)
         require(hostname=='localhost' or ('.' in hostname and len(hostname)<=253 and all(re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?',part) for part in hostname.split('.'))))
-        local=hostname=='localhost' or hostname.endswith('.local')
+        local=is_loopback or hostname.endswith('.local')
     else:
-        require(not address.is_loopback or loopback)
-        local=address.is_loopback or (any(address in net for net in LAN4) if address.version==4 else address in LAN6)
+        mapped=getattr(address,'ipv4_mapped',None)
+        endpoint=mapped if mapped is not None else address
+        require(not endpoint.is_unspecified and (not endpoint.is_loopback or loopback))
+        local=endpoint.is_loopback or (any(address in net for net in LAN4) if address.version==4 else address in LAN6)
         hostname='['+address.compressed+']' if address.version==6 else address.compressed
     require(parsed.scheme!='http' or (allow_http and local))
     return parsed.scheme+'://'+hostname+(':'+str(port) if port and port!=(443 if parsed.scheme=='https' else 80) else '')
@@ -130,12 +135,14 @@ def write(path,raw):
         stream.write(raw); stream.flush(); os.fsync(stream.fileno())
 
 
-def build(api_origin,hub_origin,output,allow_http=False,probe_origin=None,timeout=5,host=None,request=None):
-    require(type(timeout) is int and 1<=timeout<=30 and type(allow_http) is bool)
+def build(api_origin,hub_origin,output,allow_http=False,probe_origin=None,timeout=5,host=None,request=None,
+          *,native_arm64_source=False):
+    require(type(timeout) is int and 1<=timeout<=30 and type(allow_http) is bool and type(native_arm64_source) is bool)
     api=origin(api_origin,allow_http); hub=origin(hub_origin,allow_http)
     probe=origin(probe_origin or api,allow_http,loopback=True)
     output=Path(output).absolute(); ordinary(output.parent); require(not output.exists())
-    host_report=(host or H.inspect)(timeout=timeout)
+    host_options={'native_arm64_source': True} if native_arm64_source else {}
+    host_report=(host or H.inspect)(timeout=timeout,**host_options)
     observation=(request or query)(probe,timeout)
     if observation['status']=='ok': profile(observation['profile'])
     host_ok=host_report['prerequisitesPassed'] is True
@@ -191,9 +198,12 @@ def main():
     for name in ('api-origin','hub-origin','output'): parser.add_argument('--'+name,required=True,type=Path if name=='output' else str)
     parser.add_argument('--probe-origin')
     parser.add_argument('--allow-isolated-http',action='store_true')
+    parser.add_argument('--native-arm64-source',action='store_true',
+                        help='Check Linux ARM64 source-build host prerequisites.')
     parser.add_argument('--timeout',type=int,choices=range(1,31),default=5)
     args=parser.parse_args()
-    try: report=build(args.api_origin,args.hub_origin,args.output,args.allow_isolated_http,args.probe_origin,args.timeout)
+    try: report=build(args.api_origin,args.hub_origin,args.output,args.allow_isolated_http,args.probe_origin,args.timeout,
+                     native_arm64_source=args.native_arm64_source)
     except (ValueError,OSError,UnicodeError,KeyError,TypeError,RecursionError):
         parser.exit(2,'Readiness packet refused; check explicit origins, isolated HTTP acknowledgement and new output.\n')
     print(json.dumps(dict(reportExported=True,observationsPassed=report['observationsPassed'],targetExported=report['targetExported'],

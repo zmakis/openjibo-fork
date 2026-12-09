@@ -667,6 +667,80 @@ internal static class PortalEndpoints
             return Results.Json(new { removed = true, memberId });
         });
 
+        app.MapGet("/api/portal/loop-members/{memberId}/photo", async (
+            string memberId,
+            HttpRequest request,
+            PortalSessionService sessions,
+            ICloudStateStore store,
+            LoopProfilePhotoService photos,
+            CancellationToken cancellationToken) =>
+        {
+            var session = ResolvePortalSession(request, null, sessions);
+            if (session is null) return Results.Unauthorized();
+
+            var loopId = ResolvePortalLoopId(store, session);
+            var member = FindPhotoMember(store, loopId, memberId);
+            if (member is null) return Results.NotFound();
+
+            var photo = await photos.LoadAsync(loopId, member.Id, cancellationToken);
+            return photo is null ? Results.NotFound() : ServeLoopProfilePhoto(request.HttpContext, photo);
+        });
+
+        app.MapPut("/api/portal/loop-members/{memberId}/photo", async (
+            string memberId,
+            HttpRequest request,
+            PortalSessionService sessions,
+            ICloudStateStore store,
+            LoopProfilePhotoService photos,
+            LoopUpdatedPushService loopUpdatedPushService,
+            CancellationToken cancellationToken) =>
+        {
+            var session = ResolvePortalSession(request, null, sessions);
+            if (session is null) return Results.Unauthorized();
+
+            var loopId = ResolvePortalLoopId(store, session);
+            var member = FindPhotoMember(store, loopId, memberId);
+            if (member is null) return Results.NotFound();
+
+            if (!string.Equals(request.ContentType, LoopProfilePhotoService.ContentType, StringComparison.OrdinalIgnoreCase))
+                return Results.Json(new { error = "Upload the profile photo as a JPEG." }, statusCode: 415);
+
+            if (request.ContentLength > LoopProfilePhotoService.MaxBytes)
+                return Results.Json(new { error = "The profile photo must be 256 KB or smaller." }, statusCode: 413);
+
+            var buffer = new byte[LoopProfilePhotoService.MaxBytes + 1];
+            var length = await request.Body.ReadAtLeastAsync(buffer, buffer.Length, false, cancellationToken);
+            if (length > LoopProfilePhotoService.MaxBytes)
+                return Results.Json(new { error = "The profile photo must be 256 KB or smaller." }, statusCode: 413);
+
+            if (!LoopProfilePhotoService.IsSupportedJpeg(buffer.AsSpan(0, length)))
+                return Results.BadRequest(new { error = "Upload a JPEG no larger than 512 pixels on either side." });
+
+            await photos.StoreAsync(loopId, member.Id, buffer[..length], cancellationToken);
+            await TryPushLoopUpdatedAsync(loopUpdatedPushService, session, loopId, cancellationToken);
+            return Results.NoContent();
+        });
+
+        app.MapGet(LoopProfilePhotoService.RobotDownloadRoute, async (
+            string loopId,
+            string memberId,
+            string version,
+            string? ticket,
+            HttpContext context,
+            PortalSessionService sessions,
+            ICloudStateStore store,
+            LoopProfilePhotoService photos,
+            CancellationToken cancellationToken) =>
+        {
+            if (!sessions.CanDownloadLoopPhoto(ticket, loopId, memberId, version) ||
+                FindPhotoMember(store, loopId, memberId) is null) return Results.NotFound();
+
+            var photo = await photos.LoadAsync(loopId, memberId, cancellationToken);
+            return photo is not null && LoopProfilePhotoService.Version(photo) == version
+                ? ServeLoopProfilePhoto(context, photo)
+                : Results.NotFound();
+        });
+
         app.MapPost("/api/portal/calendar-feeds/{memberId}/test", async (
             string memberId,
             [FromBody] TestMemberCalendarFeedRequest request,
@@ -731,7 +805,10 @@ internal static class PortalEndpoints
             if (session is null)
                 return Results.Unauthorized();
 
-            var graph = cloudStateStore.GetIdentityGraph(ResolvePortalLoopId(cloudStateStore, session));
+            var graph = ResolvePortalIdentityGraph(cloudStateStore, session);
+            if (graph is null)
+                return Results.NotFound(new { error = "The selected Jibo's identity is unavailable." });
+
             return Results.Json(new
             {
                 graph.AccountId,
@@ -761,22 +838,15 @@ internal static class PortalEndpoints
             ICloudStateStore cloudStateStore) =>
         {
             var session = ResolvePortalSession(httpRequest, request.PortalSessionToken, portalSessionService);
-            if (session is null)
+            if (session is null || !IsAdminSession(session))
                 return Results.Unauthorized();
 
             if (string.IsNullOrWhiteSpace(request.Anchor))
                 return Results.BadRequest(new { error = "anchor is required." });
 
-            cloudStateStore.RevokeIdentityGraphAnchor(request.Anchor);
-            var graph = cloudStateStore.GetIdentityGraph(ResolvePortalLoopId(cloudStateStore, session));
-
-            return Results.Json(new
-            {
-                revoked = true,
-                anchor = request.Anchor.Trim(),
-                graph.AdmissionAssessment,
-                graph.EvidenceBundle
-            });
+            var anchor = request.Anchor.Trim();
+            cloudStateStore.RevokeIdentityGraphAnchor(anchor);
+            return Results.Json(new { revoked = true, anchor });
         });
 
         app.MapGet("/api/portal/identity-graph/evidence-bundle", (
@@ -788,7 +858,13 @@ internal static class PortalEndpoints
             if (session is null)
                 return Results.Unauthorized();
 
-            var graph = cloudStateStore.GetIdentityGraph(ResolvePortalLoopId(cloudStateStore, session));
+            var graph = ResolvePortalIdentityGraph(cloudStateStore, session);
+            if (graph is null)
+                return Results.NotFound(new { error = "The selected Jibo's identity is unavailable." });
+
+            if (string.IsNullOrWhiteSpace(graph.EvidenceBundle.Envelope))
+                return Results.NotFound(new { error = "No signed evidence bundle is available for this Jibo." });
+
             var fileName = $"openjibo-identity-evidence-{graph.DeviceId}-{graph.EvidenceBundle.BundleHash}.txt";
             return Results.File(
                 Encoding.UTF8.GetBytes(graph.EvidenceBundle.Envelope),
@@ -957,109 +1033,6 @@ internal static class PortalEndpoints
             });
         });
 
-
-        app.MapGet("/api/portal/admin/summary", (
-            HttpRequest request,
-            PortalSessionService portalSessionService,
-            ICloudStateStore cloudStateStore,
-            IUserIntegrationStore integrationStore,
-            HomeAssistantConnectionRegistry registry) =>
-        {
-            var session = ResolvePortalSession(request, null, portalSessionService);
-            if (session is null)
-                return Results.Unauthorized();
-
-            var loopId = ResolvePortalLoopId(cloudStateStore, session);
-            var robot = ResolvePortalRobot(cloudStateStore, session);
-            var persistence = cloudStateStore.GetPersistenceStateInfo();
-            var graph = cloudStateStore.GetIdentityGraph(loopId);
-            var backups = cloudStateStore.GetBackups()
-                .Where(backup => string.Equals(backup.LoopId, loopId, StringComparison.OrdinalIgnoreCase))
-                .ToArray();
-            var updates = cloudStateStore.ListUpdates();
-            var media = cloudStateStore.ListMedia([loopId]);
-            var people = graph.People;
-            var haLink = integrationStore.FindLinkForJibo(session.FriendlyId, session.FriendlyId, session.OwnershipEpoch ?? "unowned");
-            var robotKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-                { session.DeviceId, session.FriendlyId };
-            var trustedServerAdmissions = cloudStateStore.GetTrustedServerAdmissions()
-                .Where(admission =>
-                    robotKeys.Contains(admission.ActorDeviceId) ||
-                    robotKeys.Contains(admission.ActorFriendlyId))
-                .ToArray();
-
-            return Results.Json(new
-            {
-                cloudVersion = OpenJiboCloudBuildInfo.Version,
-                persistence,
-                robot = new
-                {
-                    robot.DeviceId,
-                    robot.RobotId,
-                    robot.FriendlyName,
-                    robot.FirmwareVersion,
-                    robot.ApplicationVersion,
-                    robot.IsActive,
-                    robot.HostMappings
-                },
-                counts = new
-                {
-                    loops = 1,
-                    people = people.Count,
-                    updates = updates.Count,
-                    backups = backups.Length,
-                    media = media.Count,
-                    homeAssistantLinks = haLink is null ? 0 : 1,
-                    homeAssistantConnected = haLink is not null && registry.IsInstanceConnected(haLink.HaInstanceId)
-                        ? 1
-                        : 0,
-                    identityRelationships = graph.Relationships.Count,
-                    identityEvidenceSignals = graph.EvidenceSignals.Count,
-                    trustedServerAdmissions = trustedServerAdmissions.Length
-                },
-                conversion = new
-                {
-                    targetMode = robot.HostMappings.TryGetValue("api.jibo.com", out var apiHost) &&
-                                 apiHost.Contains("openjibo", StringComparison.OrdinalIgnoreCase)
-                        ? "open-jibo"
-                        : "unconfirmed",
-                    hostMappings = robot.HostMappings,
-                    requiredHostMappings = RequiredLegacyHostMappings,
-                    missingHostMappings = GetMissingRequiredHostMappings(robot),
-                    trustedServerAdmissions = trustedServerAdmissions.Take(5).Select(admission => new
-                    {
-                        admission.CanonicalHost,
-                        admission.ServerKind,
-                        admission.Action,
-                        admission.ActorFriendlyId,
-                        admission.CreatedUtc,
-                        admission.SignatureKeyId,
-                        admission.Signature
-                    }),
-                    blockers = BuildAdminConversionBlockers(robot, graph),
-                    operatorQuestions = new[]
-                    {
-                        "Which physical robot variant should be the first conversion target?",
-                        "Has the latest non-destructive backup/rollback snapshot been filmed and approved?",
-                        "Which safe awakening assets are approved for first-boot reuse?",
-                        "Do live websocket captures expose stable face/person identifiers, or should the demo stay smoke-seeded?"
-                    }
-                },
-                harness = new
-                {
-                    url = "/harness",
-                    suggestedOperations = new[]
-                    {
-                        "OOBE_20161026.AuditConversion",
-                        "OOBE_20161026.PrepareRobot",
-                        "OOBE_20161026.GetStatus",
-                        "OOBE_20161026.VerifyConnection",
-                        "Robot_20160225.GetRobot",
-                        "Update_20160225.ListUpdates"
-                    }
-                }
-            });
-        });
 
         app.MapPost("/api/portal/status/login", (
             [FromBody] AdminStatusLoginRequest request,
@@ -1652,7 +1625,8 @@ internal static class PortalEndpoints
             [FromBody] LinkStatusSessionRequest request,
             HttpRequest httpRequest,
             PortalSessionService portalSessionService,
-            ICloudStateStore cloudStateStore) =>
+            ICloudStateStore cloudStateStore,
+            RobotPresenceRegistry robotPresenceRegistry) =>
         {
             var session = ResolvePortalSession(httpRequest, request.PortalSessionToken, portalSessionService);
             if (session is null || !IsAdminSession(session))
@@ -1664,8 +1638,11 @@ internal static class PortalEndpoints
             var lastSeenUtc = liveSession?.LastSeenUtc ?? request.LastSeenUtc;
             if (string.IsNullOrWhiteSpace(observedDeviceId) || lastSeenUtc is null)
                 return Results.NotFound(new { error = "Live session was not found on this replica and its observed identity was not supplied." });
-            if (DateTimeOffset.UtcNow - lastSeenUtc.Value > StatusHeartbeatWindow ||
-                lastSeenUtc.Value > DateTimeOffset.UtcNow.AddMinutes(1))
+            var now = DateTimeOffset.UtcNow;
+            var hasOpenSocket = liveSession is not null && robotPresenceRegistry.GetLiveConnections().Any(connection =>
+                string.Equals(connection.SessionId, liveSession.SessionId, StringComparison.OrdinalIgnoreCase));
+            if ((!hasOpenSocket && now - lastSeenUtc.Value > StatusHeartbeatWindow) ||
+                lastSeenUtc.Value > now.AddMinutes(1))
                 return Results.BadRequest(new { error = "Only a currently live session can be linked." });
             if (string.IsNullOrWhiteSpace(request.DeviceId) ||
                 cloudStateStore.FindDeviceByFriendlyId(request.DeviceId) is null)
@@ -2006,24 +1983,31 @@ internal static class PortalEndpoints
         var processStartUtc = process.StartTime.ToUniversalTime();
         var persistence = cloudStateStore.GetPersistenceStateInfo();
         var deploymentMode = configuration["OpenJibo:Deployment:Mode"] ?? "unspecified";
+        var requiresLegacyDnsProof = deploymentMode.Equals("self-hosted-isolated", StringComparison.OrdinalIgnoreCase) ||
+                                     deploymentMode.Equals("self-hosted-hybrid", StringComparison.OrdinalIgnoreCase) ||
+                                     deploymentMode.Equals("self-hosted", StringComparison.OrdinalIgnoreCase);
         var revision = Environment.GetEnvironmentVariable("CONTAINER_APP_REVISION") ?? "local";
         var hasLocalWhisperSetting = bool.TryParse(
             configuration["OpenJibo:Stt:EnableLocalWhisperCpp"], out var localWhisperEnabled);
         var allDevices = cloudStateStore.GetDevicesForAdministration();
         var sessions = cloudStateStore.GetSessions();
+        var liveConnections = robotPresenceRegistry.GetLiveConnections(sessions, allDevices);
+        var openSessionIds = liveConnections.Select(connection => connection.SessionId)
+            .OfType<string>().ToHashSet(StringComparer.OrdinalIgnoreCase);
         // GetSessions intentionally includes durable issued-token records. Those
         // records are authentication history, not live WebSocket sessions, and a
         // client retrying token issuance must not flood or distort fleet presence.
         var activeSessions = sessions
-            .Where(session => !string.IsNullOrWhiteSpace(session.Token) &&
+            .Where(session => openSessionIds.Contains(session.SessionId) ||
+                              !string.IsNullOrWhiteSpace(session.Token) &&
                               cloudStateStore.FindActiveSessionByToken(session.Token)?.SessionId
                                   .Equals(session.SessionId, StringComparison.OrdinalIgnoreCase) == true)
             .ToArray();
         var recentSessions = activeSessions
-            .Where(session => now - session.LastSeenUtc <= StatusHeartbeatWindow)
+            .Where(session => openSessionIds.Contains(session.SessionId) || now - session.LastSeenUtc <= StatusHeartbeatWindow)
             .ToArray();
-        var liveConnections = robotPresenceRegistry.GetLiveConnections();
-        var robots = BuildReconciledRobotStatuses(allDevices, activeSessions, recentSessions, liveConnections, now, includeHidden)
+        var robots = BuildReconciledRobotStatuses(allDevices, activeSessions, recentSessions, liveConnections, now,
+                includeHidden, requiresLegacyDnsProof)
             .Select(robot => robot with
             {
                 IdentitySuggestion = identitySuggestionStore.GetSuggestion(robot.DeviceId, allDevices)
@@ -2067,6 +2051,7 @@ internal static class PortalEndpoints
                 deployment = new
                 {
                     mode = deploymentMode,
+                    requiredLegacyHostMappings = requiresLegacyDnsProof ? RequiredLegacyHostMappings : [],
                     revision,
                     replica = serverIdentity.InstanceId,
                     instanceId = $"{revision}/{serverIdentity.InstanceId}",
@@ -2120,7 +2105,7 @@ internal static class PortalEndpoints
                 recentlySeenRobots = robots.Count(robot => robot.Presence == "recently-seen"),
                 totalSessions = activeSessions.Length,
                 liveSessions = recentSessions.Length,
-                staleSessions = activeSessions.Count(session => now - session.LastSeenUtc > StatusHeartbeatWindow),
+                staleSessions = activeSessions.Length - recentSessions.Length,
                 latestSeenUtc,
                 oldestLiveSessionCreatedUtc,
                 averageHeartbeatAgeSeconds = recentSessions.Length > 0
@@ -2171,9 +2156,10 @@ internal static class PortalEndpoints
                     registeredRobotId = ReadSessionMetadata(session, "registeredRobotId"),
                     sessionBindingAudit = ReadSessionMetadata(session, "sessionBindingAudit"),
                     session.HostName,
-                    session.Path,
+                    path = RequestLogSanitizer.RedactWebSocketPath(session.Kind, session.Path),
                     session.CreatedUtc,
                     session.LastSeenUtc,
+                    isSocketOpen = openSessionIds.Contains(session.SessionId),
                     heartbeatAgeSeconds = (now - session.LastSeenUtc).TotalSeconds
                 })
                 .ToArray(),
@@ -2188,11 +2174,11 @@ internal static class PortalEndpoints
                     registeredDeviceId = ReadSessionMetadata(session, "registeredDeviceId"),
                     registeredRobotId = ReadSessionMetadata(session, "registeredRobotId"),
                     session.HostName,
-                    session.Path,
+                    path = RequestLogSanitizer.RedactWebSocketPath(session.Kind, session.Path),
                     session.CreatedUtc,
                     session.LastSeenUtc,
                     heartbeatAgeSeconds = (now - session.LastSeenUtc).TotalSeconds,
-                    isStale = now - session.LastSeenUtc > StatusHeartbeatWindow
+                    isStale = !openSessionIds.Contains(session.SessionId) && now - session.LastSeenUtc > StatusHeartbeatWindow
                 })
                 .ToArray()
         };
@@ -2509,7 +2495,8 @@ internal static class PortalEndpoints
         IReadOnlyList<CloudSession> recentSessions,
         IReadOnlyList<RobotPresenceConnection> liveConnections,
         DateTimeOffset now,
-        bool includeHidden)
+        bool includeHidden,
+        bool requiresLegacyDnsProof)
     {
         if (devices.Count == 0)
             return [];
@@ -2538,7 +2525,7 @@ internal static class PortalEndpoints
             var matchingDeviceIndices = new List<int>();
             for (var deviceIndex = 0; deviceIndex < devices.Count; deviceIndex++)
             {
-                if (ConnectionMatchesDevice(liveConnections[connectionIndex], devices[deviceIndex]))
+                if (liveConnections[connectionIndex].MatchesDevice(devices[deviceIndex]))
                     matchingDeviceIndices.Add(deviceIndex);
             }
 
@@ -2568,7 +2555,7 @@ internal static class PortalEndpoints
                 .Where(session => groupDevices.Any(device => SessionMatchesDevice(session, device)))
                 .ToArray();
             var groupConnections = liveConnections
-                .Where(connection => groupDevices.Any(device => ConnectionMatchesDevice(connection, device)))
+                .Where(connection => groupDevices.Any(connection.MatchesDevice))
                 .ToArray();
 
             var groupIsSynthetic = groupDevices.All(IsSyntheticDevice);
@@ -2641,7 +2628,12 @@ internal static class PortalEndpoints
                     .Distinct(StringComparer.OrdinalIgnoreCase)
                     .OrderBy(kind => kind, StringComparer.OrdinalIgnoreCase)
                     .ToArray(),
-                sleepState));
+                sleepState)
+            {
+                MissingLegacyHostMappings = requiresLegacyDnsProof && !groupIsSynthetic
+                    ? GetMissingRequiredHostMappings(primaryDevice)
+                    : null
+            });
         }
 
         return visibleRows
@@ -2757,7 +2749,7 @@ internal static class PortalEndpoints
                 RobotRegistrationSources.Normalize(device.RegistrationSource, device.DeviceId),
                 RobotRegistrationSources.Unknown,
                 StringComparison.OrdinalIgnoreCase))
-            .ThenByDescending(device => connections.Any(connection => ConnectionMatchesDevice(connection, device)))
+            .ThenByDescending(device => connections.Any(connection => connection.MatchesDevice(device)))
             .ThenByDescending(device => GetLatestMatchedSessionUtc(device, sessions) ?? DateTimeOffset.MinValue)
             .ThenBy(device => device.FriendlyName, StringComparer.OrdinalIgnoreCase)
             .ThenBy(device => device.DeviceId, StringComparer.OrdinalIgnoreCase)
@@ -2823,9 +2815,6 @@ internal static class PortalEndpoints
                 yield return value.Trim();
         }
     }
-
-    private static bool ConnectionMatchesDevice(RobotPresenceConnection connection, DeviceRegistration device) =>
-        connection.RobotKeys.Contains(device.DeviceId) || connection.RobotKeys.Contains(device.RobotId);
 
     private static bool IsSyntheticDevice(DeviceRegistration device) =>
         RobotRegistrationSources.IsSynthetic(
@@ -2906,6 +2895,7 @@ internal static class PortalEndpoints
         string? SleepState)
     {
         public RobotIdentitySuggestion? IdentitySuggestion { get; init; }
+        public IReadOnlyList<string>? MissingLegacyHostMappings { get; init; }
     }
 
     private sealed class DisjointSet
@@ -2973,27 +2963,6 @@ internal static class PortalEndpoints
             HostMappings = new Dictionary<string, string>(device.HostMappings, StringComparer.OrdinalIgnoreCase)
         };
 
-
-    private static IReadOnlyList<string> BuildAdminConversionBlockers(
-        DeviceRegistration robot,
-        IdentityGraphSnapshot graph)
-    {
-        var blockers = new List<string>();
-
-        if (!robot.IsActive)
-            blockers.Add("robot-not-active");
-
-        if (robot.HostMappings.Count == 0)
-            blockers.Add("missing-host-mappings");
-
-        if (graph.AdmissionAssessment.BlockingEvidence.Count > 0)
-            blockers.AddRange(graph.AdmissionAssessment.BlockingEvidence.Select(evidence => $"identity-{evidence}"));
-
-        foreach (var missingHost in GetMissingRequiredHostMappings(robot))
-            blockers.Add($"missing-host-mapping:{missingHost}");
-
-        return blockers.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-    }
 
     private static IReadOnlyList<string> GetMissingRequiredHostMappings(DeviceRegistration robot)
     {
@@ -3401,6 +3370,17 @@ internal static class PortalEndpoints
         string? LastName,
         string? Nickname);
 
+    private static LoopMemberRecord? FindPhotoMember(ICloudStateStore store, string loopId, string memberId) =>
+        store.GetLoopMembers(loopId).FirstOrDefault(member =>
+            member.Id.Equals(memberId, StringComparison.OrdinalIgnoreCase) && LoopProfilePhotoService.CanHavePhoto(member));
+
+    private static IResult ServeLoopProfilePhoto(HttpContext context, byte[] photo)
+    {
+        context.Response.Headers.CacheControl = "private, no-store";
+        context.Response.Headers.XContentTypeOptions = "nosniff";
+        return Results.Bytes(photo, LoopProfilePhotoService.ContentType);
+    }
+
     private static object BuildLoopMembersPayload(ICloudStateStore cloudStateStore, string loopId)
     {
         var members = cloudStateStore.GetLoopMembers(loopId)
@@ -3430,7 +3410,8 @@ internal static class PortalEndpoints
             displayName,
             gender = member.Gender,
             type = member.Type,
-            canRemove = member.Type is not "owner" and not "robot"
+            canRemove = member.Type is not "owner" and not "robot",
+            canUploadPhoto = LoopProfilePhotoService.CanHavePhoto(member)
         };
     }
 
@@ -3464,18 +3445,17 @@ internal static class PortalEndpoints
         return loop.LoopId;
     }
 
-    private static DeviceRegistration ResolvePortalRobot(
-        ICloudStateStore cloudStateStore,
+    private static IdentityGraphSnapshot? ResolvePortalIdentityGraph(
+        ICloudStateStore store,
         PortalSessionService.PortalSession session)
     {
-        return cloudStateStore.FindDeviceByFriendlyId(session.DeviceId) ??
-               cloudStateStore.FindDeviceByFriendlyId(session.FriendlyId) ??
-               new DeviceRegistration
-               {
-                   DeviceId = session.DeviceId,
-                   RobotId = session.FriendlyId,
-                   FriendlyName = session.FriendlyId
-               };
+        var robot = store.FindDeviceByFriendlyId(session.DeviceId);
+        if (robot is null ||
+            !robot.DeviceId.Equals(session.DeviceId, StringComparison.OrdinalIgnoreCase) ||
+            !robot.RobotId.Equals(session.FriendlyId, StringComparison.OrdinalIgnoreCase))
+            return null;
+
+        return store.GetIdentityGraph(ResolvePortalLoopId(store, session), robot);
     }
 
     private static object BuildHomeAssistantPayload(

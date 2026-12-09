@@ -24,7 +24,7 @@ public sealed partial class JiboInteractionService
             : configured;
     }
 
-    private static DateTimeOffset? TryResolveReferenceLocalTime(TurnContext turn)
+    internal static DateTimeOffset? TryResolveReferenceLocalTime(TurnContext turn)
     {
         var zone = HomeTimeZoneOverride();
         if (zone is null) return TryResolveReferenceLocalTimeFromRobot(turn);

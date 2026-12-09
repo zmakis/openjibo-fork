@@ -310,8 +310,8 @@ public sealed class InMemoryJiboExperienceContentRepository : IJiboExperienceCon
             ],
             CanLearnReplies =
             [
-                "I do learn. My learning comes from a combination of talking to you, and getting fun updates from jibo the company.",
-                "I can learn yes. I learn some things by talking to people, and lots more things when I get updates to my software."
+                "I can remember some things you tell me, like your favorite color. Software updates teach me new tricks.",
+                "I can learn a few things about you when we talk. And I get more to do when my software gets an update."
             ],
             CanLaughReplies =
             [
@@ -536,10 +536,10 @@ public sealed class InMemoryJiboExperienceContentRepository : IJiboExperienceCon
             ],
             BlackHistoryMonthFactReplies =
             [
-                "On February 2, 1915, Ernest Just, a genetic biologist, won the Spingarn Medal for work he did on cell division and fertilization.",
-                "The famous poet Langston Hughes was born on February 1, 1902.",
-                "On February 9, 1952, Ralph Ellison's novel Invisible Man, won the National Book Award.",
-                "The writer Maya Angelou won lots of awards in her life. She won three Grammys, the National Medal of Arts, the Lincoln Medal, and the Presidential Medal of Freedom."
+                "In 1915, biologist Ernest Just became the first recipient of the NAACP's Spingarn Medal.",
+                "The poet Langston Hughes was born on February 1 in Joplin, Missouri.",
+                "Ralph Ellison published Invisible Man in 1952. It won the National Book Award for fiction in 1953.",
+                "The writer Maya Angelou won three Grammys and received the National Medal of Arts and the Presidential Medal of Freedom."
             ],
             HowAreYouReplies =
             [
@@ -615,20 +615,20 @@ public sealed class InMemoryJiboExperienceContentRepository : IJiboExperienceCon
             ],
             BackupHowReplies =
             [
-                "That sounds a little bit out of my area of expertise. You can get info on that in the Help section of the Jibo App. Or try the website, support dot jibo dot com."
+                "Ask whoever runs my Open Jibo cloud what it can back up. A cloud backup can cover some of my settings and Loop data. The steps depend on how I was set up."
             ],
             RestoreHowReplies =
             [
-                "That sounds a little bit out of my area of expertise. You can get info on that in the Help section of the Jibo App. Or try the website, support dot jibo dot com."
+                "Ask whoever runs my Open Jibo cloud what it can back up. A cloud backup can cover some of my settings and Loop data. The steps depend on how I was set up."
             ],
             UpdateNextReplies =
             [
-                "That's a good question. I think they've been coming every few weeks.",
-                "I never know exactly when my next update is coming, but they do seem to come pretty regularly."
+                "I don't know when my next update is coming. For rollout information, ask whoever runs my Open Jibo cloud.",
+                "I never know exactly when my next update is coming. You can ask me for my cloud version to see what I'm running now."
             ],
             UpdateLastReplies =
             [
-                "Good question. The release notes page on the website support dot jibo dot com, will tell you the dates of all my past software updates."
+                "I don't have my last update date handy. The Open Jibo release notes page lists project changes. You can ask me for my cloud version."
             ],
             RecommendMovieReplies =
             [

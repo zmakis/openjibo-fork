@@ -45,9 +45,59 @@ internal static class JiboLegacyDateRange
         var parts = arguments.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         if (parts.Length != 2) return false;
 
-        if (!TryParseMonthDay(parts[0], out var startMonth, out var startDay)) return false;
-        if (!TryParseMonthDay(parts[1], out var endMonth, out var endDay)) return false;
+        if (!TryResolveBoundary(parts[0], currentDate.Year, out var startMonth, out var startDay)) return false;
+        if (!TryResolveBoundary(parts[1], currentDate.Year, out var endMonth, out var endDay)) return false;
 
         return IsDateInRange(currentDate, startMonth, startDay, endMonth, endDay);
+    }
+
+    private static bool TryResolveBoundary(string value, int year, out int month, out int day)
+    {
+        var token = value.Trim().Trim('\'', '"').AsSpan();
+        var offsetIndex = token.IndexOfAny('+', '-');
+        var holiday = offsetIndex >= 0 ? token[..offsetIndex] : token;
+        var holidayDate = holiday switch
+        {
+            "usthanksgiving" => HolidayDateCalculator.NthWeekdayOfMonth(year, 11, DayOfWeek.Thursday, 4),
+            "usmothersday" => HolidayDateCalculator.NthWeekdayOfMonth(year, 5, DayOfWeek.Sunday, 2),
+            "usfathersday" => HolidayDateCalculator.NthWeekdayOfMonth(year, 6, DayOfWeek.Sunday, 3),
+            "usmartinlutherkingday" => HolidayDateCalculator.NthWeekdayOfMonth(year, 1, DayOfWeek.Monday, 3),
+            "uspresidentsday" => HolidayDateCalculator.NthWeekdayOfMonth(year, 2, DayOfWeek.Monday, 3),
+            "westerneaster" => HolidayDateCalculator.CalculateWesternEasterSunday(year),
+            "orthodoxeaster" => HolidayDateCalculator.CalculateOrthodoxEasterSunday(year),
+            "lunarnewyear" => CalculateLunarNewYear(year),
+            _ => (DateOnly?)null
+        };
+        if (holidayDate is not { } date) return TryParseMonthDay(value, out month, out day);
+
+        var offset = 0;
+        if (offsetIndex >= 0 &&
+            !int.TryParse(token[offsetIndex..], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out offset))
+        {
+            month = day = 0;
+            return false;
+        }
+
+        var dayNumber = (long)date.DayNumber + offset;
+        if (dayNumber < DateOnly.MinValue.DayNumber || dayNumber > DateOnly.MaxValue.DayNumber)
+        {
+            month = day = 0;
+            return false;
+        }
+
+        var boundary = DateOnly.FromDayNumber((int)dayNumber);
+        month = boundary.Month;
+        day = boundary.Day;
+        return true;
+    }
+
+    private static DateOnly? CalculateLunarNewYear(int year)
+    {
+        var calendar = new ChineseLunisolarCalendar();
+        if (year < calendar.GetYear(calendar.MinSupportedDateTime) ||
+            year > calendar.GetYear(calendar.MaxSupportedDateTime))
+            return null;
+
+        return DateOnly.FromDateTime(calendar.ToDateTime(year, 1, 1, 0, 0, 0, 0));
     }
 }

@@ -10,12 +10,31 @@ internal static class ReactiveHolidayReplyBuilder
         string loweredTranscript,
         DateTimeOffset? referenceLocalTime,
         IReadOnlyList<string> todaysHolidayNames,
-        string intentName)
+        string intentName,
+        string? speakerName = null)
     {
         if (!JiboHolidayGreeting.TryExtractHolidayClaim(loweredTranscript, out var holidayClaim))
             holidayClaim = null;
 
-        var currentDate = DateOnly.FromDateTime((referenceLocalTime ?? DateTimeOffset.UtcNow).LocalDateTime);
+        const string genericGreetingMim = "RN_HappyHolidays";
+        var genericContext = LegacyMimScriptedReplyBuilder.BuildScriptedContext(referenceLocalTime) with
+        {
+            HasSpeaker = !string.IsNullOrWhiteSpace(speakerName)
+        };
+        if (holidayClaim is null &&
+            LegacyMimScriptedReplyBuilder.TrySelectMimReply(
+                catalog, randomizer, intentName, genericContext, speakerName, genericGreetingMim, [],
+                out var genericSelection))
+        {
+            return new JiboInteractionDecision(
+                intentName,
+                genericSelection!.ReplyText,
+                SkillPayload: LegacyMimDecisionMetadata.BuildSkillPayload(genericSelection, genericGreetingMim),
+                ContextUpdates: LegacyMimDecisionMetadata.ApplyEmotion(
+                    BuildContextUpdates("HolidayGreeting"), genericSelection.Emotion));
+        }
+
+        var currentDate = DateOnly.FromDateTime((referenceLocalTime ?? DateTimeOffset.UtcNow).DateTime);
         var isHolidayToday = JiboHolidayGreeting.IsClaimedHolidayToday(holidayClaim, todaysHolidayNames);
         var context = new LegacyMimConditionEvaluator.Context(
             holidayClaim,

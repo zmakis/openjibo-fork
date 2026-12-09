@@ -87,12 +87,31 @@ jobs:
           path: ${{ runner.temp }}/credential-delivery
           if-no-files-found: error
 
+  scheduled-backup-client:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['6.9.2', '24']
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+          package-manager-cache: false
+      - name: Test detached backup capture and upload receipt
+        run: |
+          node OpenJibo/scripts/bootstrap/test-scheduled-backup-client.cjs
+          node OpenJibo/scripts/bootstrap/test-scheduled-backup-transport.cjs
+
   host-prerequisites:
     strategy:
       fail-fast: false
       matrix:
         # Python 3.9 compatibility needs an image with published interpreter builds.
-        os: [ubuntu-24.04, windows-latest, macos-latest]
+        # The Intel macOS runner avoids the Arm runner queue while the tests still exercise Arm fixtures.
+        os: [ubuntu-24.04, windows-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -109,6 +128,54 @@ jobs:
           }
           python -I -B tests/check_self_hosted_readiness.py --output "$env:RUNNER_TEMP/self-hosted-readiness" --source-revision '${{ github.sha }}'
           if ($LASTEXITCODE -ne 0) { throw 'Readiness packet export failed.' }
+      - name: Check source stack launchers with a Docker stub
+        working-directory: OpenJibo
+        run: python -B -m unittest discover -s tests -p test_self_hosted_stack_launchers.py
+      - name: Validate restore isolation with synthetic fixtures
+        working-directory: OpenJibo
+        run: python -I -B -m unittest discover -s tests -p test_published_linux_rehearsal.py
+      - name: Rehearse the published conversion guide on macOS
+        if: runner.os == 'macOS' && github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          set -euo pipefail
+          trial=$(mktemp -d "${RUNNER_TEMP}/conversion-guide.XXXXXX")
+          archive=JiboRevival-Offline-Review.zip
+          mkdir "$trial/valid" "$trial/bad"
+          curl --fail --silent --show-error --location --proto '=https' \
+            --proto-redir '=https' --retry 3 --max-time 45 --max-filesize 5242880 \
+            --output "$trial/valid/$archive" \
+            "https://github.com/Jibo-Revival-Group/JiboAutoMod/releases/download/offline-review-2026.11.05-preview.2/$archive"
+          printf '%s' 'invalid archive' > "$trial/bad/$archive"
+          python3 -I -B - "$trial" <<'PY'
+          import json
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          guide = Path("OpenJibo/docs/offline-conversion-review-preview-20261104.md")
+          command, = re.findall(r"```bash\n(# Linux or macOS\n.*?)\n```", guide.read_text(encoding="utf-8"), re.S)
+          trial = Path(sys.argv[1])
+          valid = subprocess.run(["bash", "-c", command], cwd=trial / "valid", check=True,
+                                 capture_output=True, text=True, timeout=45)
+          report = json.loads(valid.stdout)
+          reviews = list((trial / "valid").glob("openjibo-conversion-demo.*/demo-review-*/review.html"))
+          assert len(reviews) == 1 and reviews[0].resolve() == Path(report["reviewFile"]).resolve()
+          assert report["syntheticDemo"] is True and report["readyForApply"] is False
+          bad = subprocess.run(["bash", "-c", command], cwd=trial / "bad", capture_output=True,
+                               text=True, timeout=15)
+          assert bad.returncode == 1 and "Archive checksum mismatch" in bad.stderr
+          assert not list((trial / "bad").glob("openjibo-conversion-demo.*"))
+          print("Published ZIP generated a synthetic local review. Corrupt ZIP was refused before extraction.")
+          PY
+      - name: Validate the published Windows preparer and launcher
+        if: runner.os == 'Windows'
+        working-directory: OpenJibo
+        shell: pwsh
+        run: |
+          python -B -m unittest discover -s tests -p 'test_*published_starter.py'
+          if ($LASTEXITCODE -ne 0) { throw 'Published Windows starter fixture failed.' }
       - name: Retain synthetic self-hosted setup evidence
         uses: actions/upload-artifact@v4
         with:
@@ -192,6 +259,9 @@ jobs:
         run: python3 -B -m unittest discover -s tests -p test_launch_published_starter.py
         env:
           OPENJIBO_TEST_COMPOSE_CONFIG: "1"
+
+      - name: Validate self-hosted watchdog with local command stubs
+        run: python3 -B -m unittest discover -s tests -p test_self_hosted_watchdog.py
 
       - name: Validate offline standalone starter verification
         # This fork changes docker-compose.yml (faces service), so the upstream signed
@@ -290,7 +360,10 @@ jobs:
 
       - name: Build and start managed-compatible stack
         shell: bash
-        run: bash ./scripts/cloud/invoke-openjibo-self-hosted-stack.sh --run-migration
+        run: |
+          bash ./scripts/cloud/initialize-openjibo-compose-env.sh
+          docker compose build --build-arg USE_UBUNTU_HTTPS=true api
+          bash ./scripts/cloud/invoke-openjibo-self-hosted-stack.sh --run-migration --skip-build
         env:
           OPENJIBO_POSTGRES_PASSWORD: ${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}
 
@@ -317,6 +390,27 @@ jobs:
 
       - name: Check readiness against the running disposable stack
         run: python3 -I -B tests/check_self_hosted_readiness.py --live-origin http://127.0.0.1:8080 --output "${{ runner.temp }}/readiness-before-restart" --source-revision '${{ github.sha }}'
+
+      - name: Check out the reviewed AutoMod planner
+        uses: actions/checkout@v7
+        with:
+          repository: Jibo-Revival-Group/JiboAutoMod
+          ref: e0053aa8977bb27001f38045be47ce37749a8e01
+          path: .automod-compat
+          persist-credentials: false
+
+      - name: Verify the live self-hosted target in AutoMod
+        shell: bash
+        run: |
+          set -euo pipefail
+          api=$(docker compose ps --quiet api)
+          test -n "$api"
+          bridge_ip=$(docker inspect --format '{{range .NetworkSettings.Networks}}{{println .IPAddress}}{{end}}' "$api")
+          origin="http://$bridge_ip:8080"
+          python3 -I -B tests/check_self_hosted_readiness.py \
+            --live-origin "$origin" --target-origin "$origin" \
+            --automod-planner "$GITHUB_WORKSPACE/.automod-compat/conversion_plan.py" \
+            --output "$RUNNER_TEMP/live-conversion-target" --source-revision "$GITHUB_SHA"
 
       - name: Run smoke checks
         shell: bash
@@ -398,6 +492,7 @@ jobs:
           path: |
             ${{ runner.temp }}/readiness-before-restart
             ${{ runner.temp }}/readiness-after-restart
+            ${{ runner.temp }}/live-conversion-target
             ${{ runner.temp }}/runtime-restart.json
           if-no-files-found: error
 

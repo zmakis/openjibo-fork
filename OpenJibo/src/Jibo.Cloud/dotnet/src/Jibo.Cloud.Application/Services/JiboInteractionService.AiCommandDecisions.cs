@@ -37,6 +37,7 @@ public sealed partial class JiboInteractionService
         string lowered,
         string? chitchatEmotion,
         string? preferredName,
+        GreetingPresenceProfile greetingPresence,
         CancellationToken cancellationToken)
     {
         // A command the AI rewrote that the skill router still does not recognise:
@@ -45,11 +46,13 @@ public sealed partial class JiboInteractionService
             return BuildAiCommandUnsupportedDecision();
 
         var decision = await BuildChatFallbackDecisionAsync(
+            turn,
             catalog,
             transcript,
             lowered,
             chitchatEmotion,
             preferredName,
+            greetingPresence,
             cancellationToken);
 
         if (string.Equals(decision.IntentName, AiCommandIntent, StringComparison.OrdinalIgnoreCase) &&

@@ -65,6 +65,99 @@ public sealed class JiboCloudProtocolServiceTests
     }
 
     [Fact]
+    public async Task ListLoops_ResolvesPhysicalDeviceToTheSameRegisteredLoopAsThePortal()
+    {
+        var store = new InMemoryCloudStateStore();
+        store.UpsertDevice(new DeviceRegistration { DeviceId = "physical-id", RobotId = "registered-robot" });
+        var olderLoop = store.AddLoop("Old Loop", null, "physical-id", "physical-id");
+        var portalLoop = store.AddLoop("Portal Loop", null, "registered-robot", "registered-robot");
+        store.AddLoopMember(olderLoop.LoopId, null, null, "Former", null, null, null, false, "member");
+        var added = store.AddLoopMember(portalLoop.LoopId, null, null, "Current", null, null, null, false, "member");
+        var service = new JiboCloudProtocolService(store);
+
+        var result = await service.DispatchAsync(new ProtocolEnvelope
+        {
+            Method = "POST",
+            HostName = "api.jibo.com",
+            ServicePrefix = "Loop_20160715",
+            Operation = "List",
+            DeviceId = "physical-id"
+        });
+
+        using var payload = JsonDocument.Parse(result.BodyText);
+        var loop = Assert.Single(payload.RootElement.EnumerateArray());
+        Assert.Equal(portalLoop.LoopId, loop.GetProperty("id").GetString());
+        Assert.Contains(loop.GetProperty("members").EnumerateArray(), member =>
+            member.GetProperty("id").GetString() == added.Id);
+        Assert.DoesNotContain("Former", result.BodyText);
+        var robot = Assert.Single(loop.GetProperty("members").EnumerateArray(), member =>
+            member.GetProperty("type").GetString() == "robot");
+        Assert.Equal(loop.GetProperty("robot").GetString(), robot.GetProperty("accountId").GetString());
+    }
+
+    [Fact]
+    public async Task StockLoopRequest_RequiresTheSignedOperationAndReturnsTheEnrolledRobotLoop()
+    {
+        var store = new InMemoryCloudStateStore();
+        var device = new DeviceRegistration { DeviceId = "verified-stock-device", RobotId = "verified-stock-robot" };
+        store.UpsertDevice(device);
+        var enrolledLoop = store.AddLoop(null, null, device.RobotId, device.RobotId);
+        var owner = Assert.Single(store.GetLoopMembers(enrolledLoop.LoopId), member => member.Type == "owner");
+        Assert.True(store.RemoveLoopMember(enrolledLoop.LoopId, owner.Id));
+        store.AddLoopMember(enrolledLoop.LoopId, null, null, "Enrolled household", null, null, null, false, "member");
+        var stock = new AccountProfile { AccessKeyId = "test-stock-access-key", SecretAccessKey = "synthetic-stock-secret-value" };
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["OpenJibo:Deployment:Mode"] = "managed",
+            ["OpenJibo:CanonicalApiHostname"] = "api.jibo.com",
+            ["OpenJibo:Security:StockLoopCredential"] = JsonSerializer.Serialize(new
+            {
+                device.DeviceId, region = "open-jibo", stock.AccessKeyId, stock.SecretAccessKey
+            })
+        }).Build();
+        var service = new JiboCloudProtocolService(store, configuration: config);
+        var signed = AwsSigV4RequestVerifierTests.Sign(stock, "{}", DateTimeOffset.UtcNow,
+            ["host", "x-amz-content-sha256", "x-amz-date", "x-amz-target"], region: "open-jibo",
+            service: "Loop", target: "Loop_20160324.ListLoops");
+        var request = new ProtocolEnvelope
+        {
+            Method = "POST", Path = "/", HostName = "api.jibo.com",
+            ServicePrefix = "Loop_20160324", Operation = "ListLoops",
+            Headers = signed.Headers, BodyText = signed.BodyText, BodyBytes = signed.BodyBytes
+        };
+
+        var result = await service.DispatchAsync(request);
+        using var payload = JsonDocument.Parse(result.BodyText);
+        var loop = Assert.Single(payload.RootElement.EnumerateArray());
+        Assert.Equal(enrolledLoop.LoopId, loop.GetProperty("id").GetString());
+        Assert.Contains("Enrolled household", result.BodyText);
+        var members = loop.GetProperty("members").EnumerateArray().ToArray();
+        var robot = Assert.Single(members, member =>
+            member.GetProperty("accountId").GetString() == device.RobotId &&
+            member.GetProperty("type").GetString() == "robot");
+        var ownerEdge = Assert.Single(members, member =>
+            member.GetProperty("accountId").GetString() == loop.GetProperty("owner").GetString());
+        Assert.Equal("owner", ownerEdge.GetProperty("type").GetString());
+        Assert.Equal(JsonValueKind.Null, ownerEdge.GetProperty("account").GetProperty("firstName").ValueKind);
+        Assert.Equal(JsonValueKind.Null, robot.GetProperty("account").GetProperty("firstName").ValueKind);
+        Assert.All(members, member => Assert.Equal("accepted", member.GetProperty("status").GetString()));
+        Assert.DoesNotContain(store.GetLoopMembers(enrolledLoop.LoopId), member => member.Type == "owner");
+
+        // The credential is scoped to the signed operation, even if dispatch was routed to ListLoops.
+        request.Headers["X-Amz-Target"] = "Loop_20160324.List";
+        Assert.Equal(401, (await service.DispatchAsync(request)).StatusCode);
+        var unscoped = await service.DispatchAsync(new ProtocolEnvelope
+        {
+            Method = "POST", Path = "/", HostName = "api.jibo.com",
+            ServicePrefix = "Loop_20160324", Operation = "ListLoops"
+        });
+        Assert.DoesNotContain("Enrolled household", unscoped.BodyText);
+        using var fallback = JsonDocument.Parse(unscoped.BodyText);
+        Assert.DoesNotContain(fallback.RootElement[0].GetProperty("members").EnumerateArray(), member =>
+            member.GetProperty("type").GetString() == "robot");
+    }
+
+    [Fact]
     public void CreateHubToken_WithDeviceId_BindsSessionWithoutCreatingVisibleInventory()
     {
         var store = new InMemoryCloudStateStore();
@@ -907,6 +1000,95 @@ public sealed class JiboCloudProtocolServiceTests
         Assert.Equal("stock-us", setupBaseline.GetProperty("distribution").GetString());
         Assert.Equal("oobe", setupBaseline.GetProperty("stockMode").GetString());
     }
+
+    [Theory]
+    [InlineData("SetupRobot", true)]
+    [InlineData("ReconnectRobot", true)]
+    [InlineData("SetupRobot", false)]
+    [InlineData("ReconnectRobot", false)]
+    public async Task PreparedOobe_RefusesToReplaceTheSelectedLoop(string operation, bool selectAtPrepare)
+    {
+        var store = new InMemoryCloudStateStore();
+        var service = new JiboCloudProtocolService(store);
+        const string deviceId = "robot-loop-binding";
+        var firstLoop = selectAtPrepare ? "loop-selected" : null;
+        var prepare = await service.DispatchAsync(OobeRequest("PrepareRobot",
+            new { deviceId, loopId = firstLoop, rollbackSnapshotId = "rollback-loop-binding" }));
+        using var prepared = JsonDocument.Parse(prepare.BodyText);
+        var token = prepared.RootElement.GetProperty("token").GetString();
+        if (!selectAtPrepare)
+        {
+            var setup = await service.DispatchAsync(OobeRequest("SetupRobot", new { token, id = deviceId }));
+            Assert.Equal(200, setup.StatusCode);
+            using var completed = JsonDocument.Parse(setup.BodyText);
+            firstLoop = completed.RootElement.GetProperty("loopId").GetString();
+            Assert.False(string.IsNullOrWhiteSpace(firstLoop));
+        }
+
+        var before = store.GetLoops().Select(loop => loop.LoopId).ToArray();
+        foreach (var replacement in new[] { "loop-different", "" })
+        {
+            var rejected = await service.DispatchAsync(OobeRequest(operation,
+                new { token, id = deviceId, loopId = replacement }));
+            Assert.Equal(409, rejected.StatusCode);
+            Assert.Equal(before, store.GetLoops().Select(loop => loop.LoopId));
+            if (selectAtPrepare)
+                Assert.DoesNotContain(store.GetDevices(), device => device.DeviceId == deviceId);
+        }
+
+        var status = await service.DispatchAsync(OobeRequest("GetStatus", new { token }));
+        using var statusBody = JsonDocument.Parse(status.BodyText);
+        Assert.Equal(firstLoop, statusBody.RootElement.GetProperty("loopId").GetString());
+        Assert.Equal(!selectAtPrepare, statusBody.RootElement.GetProperty("complete").GetBoolean());
+
+        var validRetry = await service.DispatchAsync(OobeRequest(operation, new { token, id = deviceId }));
+        Assert.Equal(200, validRetry.StatusCode);
+        using var result = JsonDocument.Parse(validRetry.BodyText);
+        Assert.Equal(firstLoop, result.RootElement.GetProperty("loopId").GetString());
+    }
+
+    [Fact]
+    public async Task CompletedOobe_ReportsAndReusesTheEffectiveDeveloperTargetAcrossHosts()
+    {
+        var store = new InMemoryCloudStateStore();
+        var service = new JiboCloudProtocolService(store);
+        const string deviceId = "robot-effective-target";
+        const string originalHost = "original.example.test";
+        const string otherHost = "later.example.test";
+        var prepare = await service.DispatchAsync(OobeRequest("PrepareRobot", new
+        {
+            deviceId, targetMode = "open-jibo-developer", rollbackSnapshotId = "rollback-effective-target"
+        }));
+        using var prepared = JsonDocument.Parse(prepare.BodyText);
+        var token = prepared.RootElement.GetProperty("token").GetString();
+
+        var setup = await service.DispatchAsync(OobeRequest("SetupRobot", new { token, id = deviceId }, originalHost));
+        Assert.Equal(200, setup.StatusCode);
+        var status = await service.DispatchAsync(OobeRequest("GetStatus", new { token }, otherHost));
+        using var statusBody = JsonDocument.Parse(status.BodyText);
+        Assert.Equal(originalHost, statusBody.RootElement.GetProperty("targetHost").GetString());
+
+        var rejected = await service.DispatchAsync(OobeRequest("ReconnectRobot",
+            new { token, id = deviceId, targetHost = otherHost }, otherHost));
+        Assert.Equal(409, rejected.StatusCode);
+
+        var reconnect = await service.DispatchAsync(OobeRequest("ReconnectRobot", new { token, id = deviceId }, otherHost));
+        Assert.Equal(200, reconnect.StatusCode);
+        using var completed = JsonDocument.Parse(reconnect.BodyText);
+        Assert.Equal(originalHost, completed.RootElement.GetProperty("targetHost").GetString());
+        var device = Assert.Single(store.GetDevices(), item => item.DeviceId == deviceId);
+        Assert.Equal(originalHost, device.HostMappings["api.jibo.com"]);
+    }
+
+    private static ProtocolEnvelope OobeRequest(string operation, object body, string host = "api.openjibo.com")
+        => new()
+        {
+            HostName = host,
+            Method = "POST",
+            ServicePrefix = "OOBE_20160715",
+            Operation = operation,
+            BodyText = JsonSerializer.Serialize(body)
+        };
 
     [Fact]
     public async Task PrepareRobot_IssuesOobeTokenAndSetupCompletes()
@@ -2284,7 +2466,9 @@ public sealed class JiboCloudProtocolServiceTests
         var members = loops[0].GetProperty("members").EnumerateArray().ToArray();
         Assert.NotEmpty(members);
         Assert.Contains(members, member => member.GetProperty("type").GetString() == "owner");
-        Assert.DoesNotContain(members, member => member.GetProperty("type").GetString() == "robot");
+        var robot = Assert.Single(members, member => member.GetProperty("type").GetString() == "robot");
+        Assert.Equal(loops[0].GetProperty("robot").GetString(), robot.GetProperty("accountId").GetString());
+        Assert.False(string.IsNullOrWhiteSpace(robot.GetProperty("id").GetString()));
     }
 
     [Fact]
@@ -2589,7 +2773,10 @@ public sealed class JiboCloudProtocolServiceTests
 
         Assert.Equal(200, start.StatusCode);
 
-        await Task.Delay(1000);
+        var downloading = await WaitForSchedulerDownloadDataKindAsync(JsonValueKind.Object);
+        Assert.Equal(JsonValueKind.Object, downloading.GetProperty("data").ValueKind);
+        var completed = await WaitForSchedulerDownloadDataKindAsync(JsonValueKind.Null);
+        Assert.Equal(JsonValueKind.Null, completed.GetProperty("data").ValueKind);
 
         var updates = await _service.DispatchAsync(new ProtocolEnvelope
         {

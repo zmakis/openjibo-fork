@@ -61,6 +61,23 @@ class Readiness(unittest.TestCase):
         self.assertFalse((self.output/'target.json').exists())
         self.assertIn('Needs attention',(self.output/'readiness.html').read_text())
 
+    def test_arm64_source_mode_reaches_host_checker_and_keeps_observation_boundaries(self):
+        def arm_host(**options):
+            return Q.H.inspect(system='Linux',machine='aarch64',find=lambda _:'docker',
+                               run=lambda args,_:('ok','2.30.1' if args[1]=='compose' else '{"Os":"linux","Arch":"arm64"}'),
+                               **options)
+
+        for opted_in in (False,True):
+            with self.subTest(opted_in=opted_in):
+                output=self.root/f'arm64-{opted_in}'
+                value=Q.build('http://192.168.50.20:8080','http://hub.local:8080',output,True,
+                              host=arm_host,request=lambda *_:dict(status='ok',profile=profile()),
+                              native_arm64_source=opted_in)
+                self.assertEqual((output/'target.json').exists(),opted_in)
+                self.assertEqual(value['observationsPassed'],opted_in)
+                self.assertFalse(value['readyForApply'])
+                self.assertFalse(value['engineToRuntimeAssociationVerified'])
+
     def test_loopback_probe_does_not_certify_robot_facing_origin(self):
         value=self.build(probe_origin='http://127.0.0.1:8080')
         self.assertFalse(value['apiOriginMatchesProbe']); self.assertFalse(value['targetExported'])
@@ -78,6 +95,27 @@ class Readiness(unittest.TestCase):
                     'ftp://example.test','https://example.test:0','https://example.test:99999','https://2130706433',
                     'https://example.test/\nsecret','https://☃.test','https://example.test\\evil'):
             with self.subTest(url=url),self.assertRaises(ValueError): Q.origin(url,True)
+
+    def test_unreachable_robot_targets_are_refused_before_observing_the_host(self):
+        for api in ('https://0.0.0.0','https://[::]','https://[::ffff:0.0.0.0]',
+                    'https://[::ffff:127.0.0.1]','https://api.localhost'):
+            with self.subTest(api=api),patch.object(Q.H,'inspect',side_effect=AssertionError('no host call')):
+                with self.assertRaises(ValueError):
+                    Q.build(api,'https://hub.example.test',self.output)
+                self.assertFalse(self.output.exists())
+
+    def test_loopback_probe_accepts_local_endpoints_but_requires_a_concrete_address(self):
+        for probe in ('http://api.localhost','http://[::ffff:127.0.0.1]'):
+            with self.subTest(probe=probe):
+                self.assertTrue(Q.origin(probe,True,loopback=True).startswith('http://'))
+        with self.assertRaises(ValueError):
+            Q.origin('https://[::]',True,loopback=True)
+
+    def test_malformed_origins_are_not_normalized_into_different_targets(self):
+        for url in ('https://api.example.test?','https://api.example.test/#','https://api.example.test:',
+                    'https://[fd00::1]suffix:8080','https://[v1.example]'):
+            with self.subTest(url=url),self.assertRaises(ValueError): Q.origin(url,True)
+        self.assertEqual(Q.origin('https://[FD00::1]:8443/',False),'https://[fd00::1]:8443')
 
     def test_sqlite_profile_is_observed_but_not_postgresql_starter_readiness(self):
         data=profile(); data.update(stateBackend='sqlite',persistentStorageConfigured=False)

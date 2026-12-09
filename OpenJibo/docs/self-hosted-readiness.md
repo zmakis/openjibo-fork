@@ -21,9 +21,10 @@ calendar. This initialization does not change the configuration-only scope of
 
 ## Run
 
-Use a runtime built from source containing `GET /health/self-hosted`. Older
-published previews without that route return an attention report, not success.
-No existing deployment or image is upgraded by this command.
+Use a runtime with `GET /health/self-hosted`. The signed
+[`runtime-preview-41768412801` portable release](integration-transfer-runtime-preview-20261103.md)
+exposes this route. Older previews without it return an attention report.
+This command leaves the deployed runtime and image in place.
 
 Windows, from `OpenJibo`:
 
@@ -41,11 +42,17 @@ python3 scripts/cloud/prepare-self-hosted-readiness.py \
   --allow-isolated-http --output /review/new-server-observations
 ```
 
+When observing a source-built runtime from a Linux ARM64 host with a Linux ARM64
+Docker engine, add `--native-arm64-source` to select the
+[ARM64 host prerequisite check](platform-setup-guide.md#check-prerequisites-first).
+
 Replace example origins with your selected server addresses. HTTP requires the
 explicit isolated acknowledgement and a private/LAN or `.local` address; HTTPS
 uses normal host certificate validation. URLs containing credentials, arbitrary
-paths, queries, fragments or unsupported host syntax are refused. Loopback is
-not a robot-facing conversion target.
+paths, query or fragment delimiters, or unsupported host syntax are refused.
+Choose a robot-facing address for both origins. Loopback addresses and names
+under `.localhost` are accepted only for `--probe-origin`. Wildcard bind
+addresses, such as `0.0.0.0` and `::`, cannot be used as origins.
 
 For local setup inspection before exposing the API to the selected LAN, add
 `--probe-origin http://127.0.0.1:8080`. This observes local configuration but
@@ -107,3 +114,10 @@ CI exports synthetic packets on all three OSes and checks the actual disposable
 runtime route before and after stack restart. That verifies the wire contract
 and process availability. It does not certify real robot deployment, data survival,
 host installation, recovery or a newly published runtime image.
+
+The [signed portable rehearsal](https://github.com/transcendentsoftware-jd/JiboExperiments/actions/runs/46829987207)
+also exported a matching target from the running release on a disposable Linux
+Docker bridge. The reviewed AutoMod planner accepted the exact target and
+retained its missing audit, calibration and storage recovery blockers. This
+proves the configuration-to-plan handoff for that release. Reachability from a
+physical Jibo, Hub sockets, ownership and conversion still require separate evidence.

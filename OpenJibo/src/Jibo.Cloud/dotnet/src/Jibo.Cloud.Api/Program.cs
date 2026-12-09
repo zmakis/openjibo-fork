@@ -90,6 +90,7 @@ app.Logger.LogInformation(
     Environment.GetEnvironmentVariable("CONTAINER_APP_REVISION") ?? "local");
 
 app.UseCors();
+app.UsePortalAssetCachePolicy();
 app.UseDefaultFiles();
 app.UseStaticFiles();
 app.UseWebSockets();
@@ -115,7 +116,7 @@ app.Use(async (context, next) =>
         : "http";
     var safePath = RequestLogSanitizer.RedactWebSocketPath(socketKind, context.Request.Path);
     var safeQuery = RequestLogSanitizer.RedactQuery(context.Request.QueryString,
-        context.WebSockets.IsWebSocketRequest);
+        context.WebSockets.IsWebSocketRequest, context.Request.Path);
 
     logger.LogInformation(
         "HTTP request started traceId={TraceId} method={Method} host={Host} path={Path} " +
@@ -257,6 +258,25 @@ app.MapMethods("/{**path}", ["GET", "POST", "PUT"], async (HttpContext context, 
     {
         context.Response.StatusCode = StatusCodes.Status404NotFound;
         await context.Response.WriteAsync("Not found", cancellationToken);
+        return;
+    }
+
+    if (context.Request.Headers["X-Amz-Target"] == IScheduledBackupUploadAuthorizer.ProtocolTarget)
+    {
+        context.Response.Headers.CacheControl = "no-store";
+        context.Response.Headers["Referrer-Policy"] = "no-referrer";
+        if (context.Request.ContentLength is null or < 1 or > IScheduledBackupUploadAuthorizer.MaximumManifestBytes)
+        {
+            context.Response.StatusCode = StatusCodes.Status400BadRequest;
+            return;
+        }
+
+        // The short-lived upload token must stay out of protocol telemetry.
+        var manifest = await ApiRequestEnvelopeFactory.CreateAsync(context, cancellationToken);
+        var authorization = await service.DispatchAsync(manifest, cancellationToken);
+        context.Response.StatusCode = authorization.StatusCode;
+        context.Response.ContentType = authorization.ContentType;
+        await context.Response.WriteAsync(authorization.BodyText, cancellationToken);
         return;
     }
 

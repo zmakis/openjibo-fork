@@ -32,6 +32,9 @@ public sealed class WebSocketTurnState
     /// Early probes must wait for additional audio before re-running STT.
     /// </summary>
     public int DeferredIncompleteAudioBytes { get; set; }
+    public int IncompletePegasusDeferralCount { get; set; }
+    public string? DeferredPegasusClauseTranscript { get; set; }
+    public string? DeferredPegasusBackgroundTranscript { get; set; }
     public List<byte[]> BufferedAudioFrames { get; } = [];
     public int FinalizeAttemptCount { get; set; }
     public string? LastLocalNoInputRule { get; set; }
@@ -41,6 +44,8 @@ public sealed class WebSocketTurnState
     public bool SawContext { get; set; }
     public IReadOnlyList<string> ListenRules { get; set; } = [];
     public IReadOnlyList<string> ListenAsrHints { get; set; } = [];
+
+    public bool IsFinalizing => Volatile.Read(ref _finalizationInProgress) != 0;
 
     public bool TryBeginFinalization()
     {

@@ -274,20 +274,47 @@ public sealed class HomeAssistantPortalApiTests
 
 
     [Fact]
-    public async Task AdminSummary_ReportsRequiredLegacyHostMappingProof()
+    public async Task PortalNavigationAndScripts_AreServedWithNoStore()
     {
         await using var factory = CreateFactory();
+        using var client = factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false });
+
+        using var entry = await client.GetAsync("/portal");
+        Assert.Equal(HttpStatusCode.Redirect, entry.StatusCode);
+        Assert.True(entry.Headers.CacheControl?.NoStore);
+
+        using var page = await client.GetAsync(entry.Headers.Location);
+        Assert.Equal(HttpStatusCode.OK, page.StatusCode);
+        Assert.True(page.Headers.CacheControl?.NoStore);
+        var html = await page.Content.ReadAsStringAsync();
+        var scriptUrl = System.Text.RegularExpressions.Regex.Match(html, """/portal/portal\.js\?v=[^"]+""").Value;
+        Assert.NotEmpty(scriptUrl);
+
+        using var script = await client.GetAsync(scriptUrl);
+        Assert.Equal(HttpStatusCode.OK, script.StatusCode);
+        Assert.True(script.Headers.CacheControl?.NoStore);
+        var source = await script.Content.ReadAsStringAsync();
+        Assert.Contains("Download identity snapshot", source);
+        Assert.DoesNotContain("/api/portal/admin/summary", source);
+    }
+
+    [Theory]
+    [InlineData("managed", false)]
+    [InlineData("self-hosted-isolated", true)]
+    [InlineData("self-hosted-hybrid", true)]
+    public async Task FleetSummary_ReportsLegacyHostMappingProofOnlyForSelfHosting(string mode, bool requiresProof)
+    {
+        await using var factory = CreateFactory(deploymentMode: mode);
         var client = factory.CreateClient();
         var store = factory.Services.GetRequiredService<ICloudStateStore>();
-        var robot = store.GetRobot();
-        store.UpdateRobot(new DeviceRegistration
+        const string deviceId = "proof-device";
+        store.UpsertDevice(new DeviceRegistration
         {
-            DeviceId = robot.DeviceId,
-            RobotId = robot.RobotId,
-            FriendlyName = robot.FriendlyName,
-            FirmwareVersion = robot.FirmwareVersion,
-            ApplicationVersion = robot.ApplicationVersion,
+            DeviceId = deviceId,
+            RobotId = "proof-robot",
+            FriendlyName = "Proof Jibo",
             IsActive = true,
+            RegistrationSource = RobotRegistrationSources.Physical,
             HostMappings = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
             {
                 ["api.jibo.com"] = "openjibo.example.test",
@@ -295,28 +322,28 @@ public sealed class HomeAssistantPortalApiTests
             }
         });
 
-        var verificationService = factory.Services.GetRequiredService<JiboVerificationService>();
-        var spokenCode =
-            verificationService.IssueCodeForDevice("Ghost-Instance-Onion-Silk", "BOJW-1000-0017-0820-0020");
-
-        var confirmPayload = await (await client.PostAsJsonAsync(
-            "/api/portal/jibo-verification/confirm",
-            new { code = spokenCode })).Content.ReadFromJsonAsync<JsonElement>();
+        var sessions = factory.Services.GetRequiredService<PortalSessionService>();
         client.DefaultRequestHeaders.Authorization =
-            new AuthenticationHeaderValue("Bearer", confirmPayload.GetProperty("portalSessionToken").GetString());
-
-        var response = await client.GetAsync("/api/portal/admin/summary");
+            new AuthenticationHeaderValue("Bearer", sessions.CreateAdministratorSession().Token);
+        var response = await client.GetAsync("/api/portal/status/summary");
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         var summary = await response.Content.ReadFromJsonAsync<JsonElement>();
-        var conversion = summary.GetProperty("conversion");
-        Assert.Equal(3, conversion.GetProperty("requiredHostMappings").GetArrayLength());
-        Assert.Contains(conversion.GetProperty("requiredHostMappings").EnumerateArray(), item =>
-            item.GetString() == "neo-hub.jibo.com");
-        Assert.Contains(conversion.GetProperty("missingHostMappings").EnumerateArray(), item =>
-            item.GetString() == "neo-hub.jibo.com");
-        Assert.Contains(conversion.GetProperty("blockers").EnumerateArray(), item =>
-            item.GetString() == "missing-host-mapping:neo-hub.jibo.com");
+        var required = summary.GetProperty("service").GetProperty("deployment")
+            .GetProperty("requiredLegacyHostMappings");
+        var robot = Assert.Single(summary.GetProperty("robots").EnumerateArray(), item =>
+            item.GetProperty("deviceId").GetString() == deviceId);
+        if (requiresProof)
+        {
+            Assert.Equal(3, required.GetArrayLength());
+            var missing = Assert.Single(robot.GetProperty("missingLegacyHostMappings").EnumerateArray());
+            Assert.Equal("neo-hub.jibo.com", missing.GetString());
+        }
+        else
+        {
+            Assert.Empty(required.EnumerateArray());
+            Assert.Equal(JsonValueKind.Null, robot.GetProperty("missingLegacyHostMappings").ValueKind);
+        }
     }
 
     [Fact]
@@ -992,16 +1019,25 @@ public sealed class HomeAssistantPortalApiTests
         client.DefaultRequestHeaders.Authorization =
             new AuthenticationHeaderValue("Bearer", confirmPayload.GetProperty("portalSessionToken").GetString());
 
-        var revokeResponse = await client.PostAsJsonAsync(
-            "/api/portal/identity-graph/revocations",
-            new { anchor = "device-id:BOJW-1000-0017-0820-0020=BOJW-1000-0017-0820-0020" });
+        const string route = "/api/portal/identity-graph/revocations";
+        var revocation = new { anchor = "device-id:BOJW-1000-0017-0820-0020=BOJW-1000-0017-0820-0020" };
+        Assert.Equal(HttpStatusCode.Unauthorized, (await client.PostAsJsonAsync(route, revocation)).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized,
+            (await client.GetAsync("/api/portal/trusted-servers/admissions/export")).StatusCode);
+
+        var admin = factory.CreateClient();
+        var sessions = factory.Services.GetRequiredService<PortalSessionService>();
+        admin.DefaultRequestHeaders.Authorization =
+            new AuthenticationHeaderValue("Bearer", sessions.CreateAdministratorSession().Token);
+        var revokeResponse = await admin.PostAsJsonAsync(route, revocation);
 
         Assert.Equal(HttpStatusCode.OK, revokeResponse.StatusCode);
         var revoked = await revokeResponse.Content.ReadFromJsonAsync<JsonElement>();
         Assert.True(revoked.GetProperty("revoked").GetBoolean());
         Assert.Equal("device-id:BOJW-1000-0017-0820-0020=BOJW-1000-0017-0820-0020",
             revoked.GetProperty("anchor").GetString());
-        var admissionAssessment = revoked.GetProperty("admissionAssessment");
+        var graph = await client.GetFromJsonAsync<JsonElement>("/api/portal/identity-graph");
+        var admissionAssessment = graph.GetProperty("admissionAssessment");
         Assert.Equal("quarantine", admissionAssessment.GetProperty("recommendation").GetString());
         Assert.Contains(admissionAssessment.GetProperty("revocationChecks").EnumerateArray(), item =>
             item.GetString() == "local-revocation-match:device-id:BOJW-1000-0017-0820-0020=BOJW-1000-0017-0820-0020");
@@ -1009,7 +1045,7 @@ public sealed class HomeAssistantPortalApiTests
             item.GetString() == "revoked:device-id:BOJW-1000-0017-0820-0020=BOJW-1000-0017-0820-0020");
         Assert.Contains(admissionAssessment.GetProperty("recommendedActions").EnumerateArray(), item =>
             item.GetString() == "keep-revoked-identity-anchor-quarantined");
-        var evidenceBundle = revoked.GetProperty("evidenceBundle");
+        var evidenceBundle = graph.GetProperty("evidenceBundle");
         Assert.Equal(admissionAssessment.GetProperty("decisionHash").GetString(),
             evidenceBundle.GetProperty("admissionDecisionHash").GetString());
         Assert.Contains(
@@ -1439,6 +1475,8 @@ public sealed class HomeAssistantPortalApiTests
 
         Assert.Equal(HttpStatusCode.OK, exportResponse.StatusCode);
         Assert.Equal("application/json", exportResponse.Content.Headers.ContentType?.MediaType);
+        var script = await client.GetStringAsync("/portal/download.js");
+        Assert.Contains("async function downloadPortalFile", script);
         var exportBody = await exportResponse.Content.ReadAsStringAsync();
         Assert.Contains("\"exportedBy\": \"Portal Admin\"", exportBody);
         Assert.Contains("\"CanonicalHost\": \"export.example.openjibo.com\"", exportBody);
@@ -1493,6 +1531,63 @@ public sealed class HomeAssistantPortalApiTests
         var unclaimedDuplicate = Assert.Single(rows, robot =>
             robot.GetProperty("deviceId").GetString() == "5c0b221fdf9d450019c5e254");
         Assert.Equal("never-connected", unclaimedDuplicate.GetProperty("presence").GetString());
+    }
+
+    [Fact]
+    public async Task QuietOpenNotificationSocket_RemainsVisibleAndCanBeLinked()
+    {
+        await using var factory = CreateFactory();
+        using var client = factory.CreateClient();
+        await AuthenticateAdminAsync(client);
+        var store = factory.Services.GetRequiredService<ICloudStateStore>();
+        var presence = factory.Services.GetRequiredService<RobotPresenceRegistry>();
+        var observed = store.GetOrCreateDevice("Stock-Hardware-Name", null, null);
+        var target = store.UpsertDevice(new DeviceRegistration
+        {
+            DeviceId = "verified-portal-device", RobotId = "verified-portal-robot"
+        });
+        var session = store.OpenSession("api-socket", observed.DeviceId, "token-quiet-live", "api-socket", "/token-quiet-live");
+        var stale = store.OpenSession("api-socket", observed.DeviceId, "token-quiet-stale", "api-socket", "/token-quiet-stale");
+        session.LastSeenUtc = DateTimeOffset.UtcNow.AddHours(-1);
+        stale.LastSeenUtc = session.LastSeenUtc;
+
+        using var stream = new MemoryStream();
+        using var socket = WebSocket.CreateFromStream(stream, new WebSocketCreationOptions { IsServer = true });
+        var connectionId = presence.Register("api-socket", socket, [observed.DeviceId], session.SessionId);
+
+        var summary = await client.GetFromJsonAsync<JsonElement>("/api/portal/status/summary");
+        var row = Assert.Single(summary.GetProperty("recentSessions").EnumerateArray());
+        Assert.Equal(session.SessionId, row.GetProperty("sessionId").GetString());
+        Assert.True(row.GetProperty("isSocketOpen").GetBoolean());
+        Assert.Equal("/{notification-token}", row.GetProperty("path").GetString());
+        Assert.Equal(1, summary.GetProperty("fleet").GetProperty("staleSessions").GetInt32());
+
+        using var link = await client.PostAsJsonAsync($"/api/portal/status/sessions/{session.SessionId}/link",
+            new { deviceId = target.DeviceId });
+        Assert.Equal(HttpStatusCode.OK, link.StatusCode);
+        Assert.Equal(target.DeviceId, session.Metadata["registeredDeviceId"]?.ToString());
+
+        var linkedSummary = await client.GetFromJsonAsync<JsonElement>("/api/portal/status/summary");
+        var linkedRows = linkedSummary.GetProperty("robots").EnumerateArray().ToArray();
+        var registeredRow = Assert.Single(linkedRows, item => item.GetProperty("deviceId").GetString() == target.DeviceId);
+        Assert.Equal("online", registeredRow.GetProperty("presence").GetString());
+        Assert.Equal(1, registeredRow.GetProperty("liveConnectionCount").GetInt32());
+        var observedRow = Assert.Single(linkedRows, item => item.GetProperty("deviceId").GetString() == observed.DeviceId);
+        Assert.Equal(0, observedRow.GetProperty("liveConnectionCount").GetInt32());
+
+        using var unlink = await client.DeleteAsync($"/api/portal/status/sessions/{session.SessionId}/link");
+        Assert.Equal(HttpStatusCode.OK, unlink.StatusCode);
+        var unlinkedSummary = await client.GetFromJsonAsync<JsonElement>("/api/portal/status/summary");
+        var unlinkedRows = unlinkedSummary.GetProperty("robots").EnumerateArray().ToArray();
+        registeredRow = Assert.Single(unlinkedRows, item => item.GetProperty("deviceId").GetString() == target.DeviceId);
+        observedRow = Assert.Single(unlinkedRows, item => item.GetProperty("deviceId").GetString() == observed.DeviceId);
+        Assert.Equal(0, registeredRow.GetProperty("liveConnectionCount").GetInt32());
+        Assert.Equal(1, observedRow.GetProperty("liveConnectionCount").GetInt32());
+
+        presence.Remove(connectionId);
+        using var closed = await client.PostAsJsonAsync($"/api/portal/status/sessions/{session.SessionId}/link",
+            new { deviceId = target.DeviceId });
+        Assert.Equal(HttpStatusCode.BadRequest, closed.StatusCode);
     }
 
     [Fact]

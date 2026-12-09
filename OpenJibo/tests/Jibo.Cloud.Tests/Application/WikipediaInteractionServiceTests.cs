@@ -45,6 +45,27 @@ public sealed class WikipediaInteractionServiceTests
     }
 
     [Fact]
+    public async Task BuildDecisionAsync_CompoundPluralWhoQuestion_SendsOnlyTheSubjectToWikipedia()
+    {
+        var wikipedia = new StubWikipediaSummaryProvider("The Kansas City Chiefs are a professional football team.");
+        var search = new CapturingKnowledgeSearchService(
+            new KnowledgeSearchResult("Unexpected search.", SearchBackendKind.Wolfram));
+        var service = CreateService(wikipedia, search);
+
+        var decision = await service.BuildDecisionAsync(new TurnContext
+        {
+            RawTranscript = "Who are the Kansas City Chiefs and tell me a riddle?"
+        });
+
+        Assert.Equal("the kansas city chiefs", wikipedia.LastSubject);
+        Assert.Null(search.LastQuery);
+        Assert.Equal(new[] { "knowledge_request", "robot_tell_riddle" },
+            Assert.IsType<string[]>(decision.SkillPayload?["component_intents"]));
+        // This fork answers directly, without the "According to ..." source prefix.
+        Assert.Contains("The Kansas City Chiefs are a professional football team.", decision.ReplyText, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task BuildDecisionAsync_WhoIsNamedEntity_PrefersAiOverWikipedia_WhenAiConfigured()
     {
         var wikipedia = new SequencingWikipediaSummaryProvider(
@@ -228,6 +249,7 @@ public sealed class WikipediaInteractionServiceTests
     private sealed class StubWikipediaSummaryProvider : IWikipediaSummaryProvider
     {
         private readonly WikipediaSummaryResult _result;
+        public string? LastSubject { get; private set; }
 
         public StubWikipediaSummaryProvider(string summary)
             : this(WikipediaSummaryResult.Found(summary))
@@ -244,6 +266,7 @@ public sealed class WikipediaInteractionServiceTests
             CancellationToken cancellationToken = default,
             bool bypassCache = false)
         {
+            LastSubject = subject;
             return Task.FromResult(_result);
         }
     }

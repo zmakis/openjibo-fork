@@ -22,7 +22,8 @@ internal sealed class WebSocketRequestCoordinator(
     HubChannelLeasePolicy? channelLeases = null,
     IRuntimePairingInitiationClient? pairingClient = null,
     RuntimePairingCredentialEvidenceKey? pairingCredentialKey = null,
-    IRuntimeAccessClient? runtimeAccess = null)
+    IRuntimeAccessClient? runtimeAccess = null,
+    IHostApplicationLifetime? applicationLifetime = null)
 {
     private static readonly TimeSpan TurnWatchdogInterval = TimeSpan.FromMilliseconds(50);
     private const string ActiveConnectionIdMetadataKey = "openjibo.activeWebSocketConnectionId";
@@ -34,6 +35,7 @@ internal sealed class WebSocketRequestCoordinator(
     internal RuntimePairingCredentialEvidenceKey? PairingCredentialKey { get; init; } = pairingCredentialKey;
     internal TimeSpan LeaseRenewalInterval { get; init; } = TimeSpan.FromSeconds(5);
     internal TimeSpan CredentialRevalidationInterval { get; init; } = HubTokenContinuityMonitor.DefaultInterval;
+    internal CancellationToken ApplicationStopping { get; init; } = applicationLifetime?.ApplicationStopping ?? default;
 
     /// <summary>
     /// Test helper constructor. Production DI injects the full primary constructor.
@@ -335,6 +337,26 @@ internal sealed class WebSocketRequestCoordinator(
         }
         Task GuardLeaseAsync(CancellationToken cancellation) => GuardConnectionLeaseAsync(cancellation, idle: false);
 
+        var sendGate = new SemaphoreSlim(1, 1);
+
+        async Task SendBatchAsync(IReadOnlyList<WebSocketReply> replies, CancellationToken cancellation)
+        {
+            if (replies.Count == 0) return;
+
+            await sendGate.WaitAsync(cancellation);
+            try
+            {
+                await SendRepliesAsync(socket, replies, kind, transportMetrics, cancellation, GuardLeaseAsync);
+            }
+            finally
+            {
+                sendGate.Release();
+            }
+        }
+
+        Task PublishTurnReplyAsync(WebSocketReply reply, CancellationToken cancellation) =>
+            SendBatchAsync([reply], cancellation);
+
         async Task GuardConnectionLeaseAsync(CancellationToken cancellation, bool idle)
         {
             connectionCancellation.ThrowIfCancellationRequested();
@@ -370,7 +392,7 @@ internal sealed class WebSocketRequestCoordinator(
                 initialRobotKeys.Count);
             await telemetrySink.RecordConnectionOpenedAsync(openEnvelope, session, connectionCancellation);
             connectionCancellation.ThrowIfCancellationRequested();
-            presenceConnectionId = robotPresenceRegistry.Register(kind, socket, initialRobotKeys);
+            presenceConnectionId = robotPresenceRegistry.Register(kind, socket, initialRobotKeys, session.SessionId);
             if (string.Equals(kind, "api-socket", StringComparison.OrdinalIgnoreCase))
             {
                 var robotKeys = ResolveRobotKeys(token, session);
@@ -386,6 +408,12 @@ internal sealed class WebSocketRequestCoordinator(
                     drained);
             }
 
+            var notificationShutdown = registeredApiSocket && ApplicationStopping.CanBeCanceled
+                ? new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+                : null;
+            using var stoppingRegistration = notificationShutdown is null
+                ? default
+                : ApplicationStopping.Register(() => notificationShutdown.TrySetResult());
             Task<ReceivedSocketMessage>? pendingReceive = null;
             var watchdogDelay = Task.Delay(TurnWatchdogInterval, connectionLifetime.Token);
             while (socket.State == WebSocketState.Open)
@@ -395,16 +423,28 @@ internal sealed class WebSocketRequestCoordinator(
                 try
                 {
                     pendingReceive ??= ReceiveAsync(socket, connectionLifetime.Token);
-                    var completedTask = await Task.WhenAny(pendingReceive, watchdogDelay);
+                    var completedTask = notificationShutdown is null
+                        ? await Task.WhenAny(pendingReceive, watchdogDelay)
+                        : await Task.WhenAny(pendingReceive, watchdogDelay, notificationShutdown.Task);
+                    if (notificationShutdown?.Task.IsCompleted == true)
+                    {
+                        await CloseNotificationForShutdownAsync(socket, pendingReceive, connectionId);
+                        break;
+                    }
+
                     if (completedTask != pendingReceive)
                     {
                         watchdogDelay = Task.Delay(TurnWatchdogInterval, connectionLifetime.Token);
                         await GuardConnectionLeaseAsync(connectionLifetime.Token, idle: true);
                         var idleEnvelope = CreateEnvelope(context, kind, token, connectionId);
-                        var idleReplies = await webSocketService.HandleIdleAsync(
-                            session,
-                            idleEnvelope,
-                            connectionLifetime.Token);
+                        IReadOnlyList<WebSocketReply> idleReplies;
+                        // An idle probe must leave the receive loop free to drain the next
+                        // audio pages, just like a probe triggered by an incoming frame.
+                        using (AmbientTurnProgressPublisher.Begin(PublishTurnReplyAsync))
+                        {
+                            idleReplies = await webSocketService.HandleIdleAsync(
+                                session, idleEnvelope, connectionLifetime.Token);
+                        }
                         if (idleReplies.Count > 0)
                         {
                             logger.LogInformation(
@@ -412,8 +452,7 @@ internal sealed class WebSocketRequestCoordinator(
                                 connectionId,
                                 kind,
                                 idleReplies.Count);
-                            await SendRepliesAsync(socket, idleReplies, kind, transportMetrics,
-                                connectionLifetime.Token, GuardLeaseAsync);
+                            await SendBatchAsync(idleReplies, connectionLifetime.Token);
                             await telemetrySink.RecordOutboundAsync(
                                 idleEnvelope,
                                 session,
@@ -433,7 +472,15 @@ internal sealed class WebSocketRequestCoordinator(
                         received.Buffer.Length);
                     if (received.MessageType == WebSocketMessageType.Close)
                     {
-                        await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "bye", connectionLifetime.Token);
+                        await sendGate.WaitAsync(connectionLifetime.Token);
+                        try
+                        {
+                            await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "bye", connectionLifetime.Token);
+                        }
+                        finally
+                        {
+                            sendGate.Release();
+                        }
                         logger.LogInformation("WebSocket close frame received connectionId={ConnectionId} kind={Kind}",
                             connectionId, kind);
                         break;
@@ -466,9 +513,7 @@ internal sealed class WebSocketRequestCoordinator(
                     received.Buffer.Length);
 
                 IReadOnlyList<WebSocketReply> replies;
-                using (AmbientTurnProgressPublisher.Begin(
-                           (reply, cancellationToken) => SendRepliesAsync(socket, [reply], kind, transportMetrics,
-                               cancellationToken, GuardLeaseAsync)))
+                using (AmbientTurnProgressPublisher.Begin(PublishTurnReplyAsync))
                 {
                     replies = await webSocketService.HandleMessageAsync(envelope, connectionLifetime.Token);
                 }
@@ -487,7 +532,7 @@ internal sealed class WebSocketRequestCoordinator(
                     replies.Count);
                 await telemetrySink.RecordInboundAsync(envelope, session, SocketMessageTypeReader.Read(envelope.Text),
                     connectionLifetime.Token);
-                await SendRepliesAsync(socket, replies, kind, transportMetrics, connectionLifetime.Token, GuardLeaseAsync);
+                await SendBatchAsync(replies, connectionLifetime.Token);
 
                 await telemetrySink.RecordOutboundAsync(envelope, session, replies, connectionLifetime.Token);
             }
@@ -559,6 +604,25 @@ internal sealed class WebSocketRequestCoordinator(
             tokenFingerprint,
             isPrematureClose,
             continuityFailure ?? "not-failed");
+    }
+
+    private async Task CloseNotificationForShutdownAsync(WebSocket socket, Task<ReceivedSocketMessage> pendingReceive,
+        string connectionId)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        try
+        {
+            if (!await robotNotificationRegistry.CloseForShutdownAsync(socket, timeout.Token)) return;
+
+            logger.LogInformation("Notification socket sent shutdown close connectionId={ConnectionId}", connectionId);
+            var peerReply = await pendingReceive.WaitAsync(timeout.Token);
+            if (peerReply.MessageType == WebSocketMessageType.Close)
+                logger.LogInformation("Notification socket acknowledged shutdown close connectionId={ConnectionId}", connectionId);
+        }
+        catch (Exception exception) when (exception is OperationCanceledException or WebSocketException or ObjectDisposedException)
+        {
+            logger.LogDebug("Notification socket shutdown close did not finish connectionId={ConnectionId}", connectionId);
+        }
     }
 
     private HashSet<string> ResolveRobotKeys(string? token, CloudSession session)

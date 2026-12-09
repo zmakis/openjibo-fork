@@ -7,6 +7,15 @@ namespace Jibo.Cloud.Application.Services;
 
 public sealed class ResponsePlanToSocketMessagesMapper
 {
+    // The stock ESML parser passes animation filter attributes through without XML entity decoding.
+    // Restore the conjunction operator at the wire boundary, leaving escaped speech intact.
+    private static string FormatStockAnimationFilters(string esml) =>
+        Regex.Replace(esml, """<anim\b[^<>]*?\sfilter\s*=\s*(["'])(.*?)\1""",
+            match => match.Value[..(match.Groups[2].Index - match.Index)] +
+                     match.Groups[2].Value.Replace("&amp;(", "&(", StringComparison.Ordinal) +
+                     match.Groups[1].Value,
+            RegexOptions.CultureInvariant);
+
     public static IReadOnlyList<SocketReplyPlan> Map(ResponsePlan plan, TurnContext turn, CloudSession session,
         bool emitSkillActions)
     {
@@ -17,6 +26,15 @@ public sealed class ResponsePlanToSocketMessagesMapper
             ? transIdValue?.ToString() ?? string.Empty
             : session.LastTransId ?? string.Empty;
         var transcript = turn.NormalizedTranscript ?? turn.RawTranscript ?? string.Empty;
+        if (plan.ProtocolMetadata.TryGetValue(IntroductionsFollowUp.ReplyMetadataKey, out var localReply) &&
+            localReply is IntroductionsFollowUp.Selection selection)
+            return MapRobotSkillFollowUp(transId, IntroductionsFollowUp.Rule, transcript, selection.Intent,
+                selection.Entities, "@be/introductions");
+
+        if (string.Equals(plan.IntentName, WordOfDayOffer.TutorialIntent, StringComparison.Ordinal))
+            return MapRobotSkillFollowUp(transId, WordOfDayOffer.SurpriseRule, transcript, "whatsThat",
+                new Dictionary<string, object?>(), final: true);
+
         var clientIntent = ReadAttribute(turn, "clientIntent");
         var rules = ReadRules(turn, messageType);
         var yesNoRule = ReadYesNoRule(turn);
@@ -32,7 +50,8 @@ public sealed class ResponsePlanToSocketMessagesMapper
             string.Equals(primarySkillRule, "word-of-the-day/fun_fact", StringComparison.OrdinalIgnoreCase) &&
             string.IsNullOrWhiteSpace(clientIntent) &&
             !string.IsNullOrWhiteSpace(transcript))
-            return MapUnmatchedWordOfDayFollowUp(transId, primarySkillRule!, transcript);
+            return MapRobotSkillFollowUp(transId, primarySkillRule!, transcript, string.Empty,
+                new Dictionary<string, object?>());
 
         var isPromptEchoIntent = string.Equals(plan.IntentName, "prompt_echo", StringComparison.OrdinalIgnoreCase);
         // Robot-owned skill listens speak for themselves. Personal report is cloud-owned and still
@@ -66,6 +85,7 @@ public sealed class ResponsePlanToSocketMessagesMapper
         var isClockSkillLaunch = string.Equals(skill?.SkillName, "@be/clock", StringComparison.OrdinalIgnoreCase);
         var isReportSkillLaunch = string.Equals(skill?.SkillName, "report-skill", StringComparison.OrdinalIgnoreCase);
         var isIntroductionsLaunch = string.Equals(skill?.SkillName, "@be/introductions", StringComparison.OrdinalIgnoreCase);
+        var isCircuitSaverLaunch = string.Equals(skill?.SkillName, "@be/circuit-saver", StringComparison.OrdinalIgnoreCase);
         var idleRedirectDelayMs = 75;
         var idleCompletionDelayMs = isTurnAroundCommand ? 750 : 125;
         const int cloudSpeakDelayMs = 75;
@@ -109,6 +129,9 @@ public sealed class ResponsePlanToSocketMessagesMapper
                                           !isCloudOwnedFollowUp
                                             ? clientIntent
                                             : plan.IntentName ?? "unknown";
+        if (isCircuitSaverLaunch)
+            outboundIntent = "launchGame";
+
         var outboundAsrText = isWordOfDayGuess && !string.IsNullOrWhiteSpace(wordOfDayGuess)
             ? wordOfDayGuess
             : isWordOfDayLaunch
@@ -165,28 +188,33 @@ public sealed class ResponsePlanToSocketMessagesMapper
                                                 : isSkillListenIntent && !string.IsNullOrWhiteSpace(primarySkillRule)
                                                     ? [primarySkillRule]
                                                     : rules;
-        var entities = ReadEntities(
-            turn,
-            messageType,
-            isYesNoTurn && isYesNoIntent,
-            ShouldIncludeCreateDomain(yesNoRule),
-            isWordOfDayLaunch,
-            isGlobalCommand,
-            volumeLevel,
-            isRadioLaunch,
-            isWordOfDayGuess,
-            wordOfDayGuess,
-            radioStation,
-            isClockSkillLaunch,
-            clockDomain,
-            timerHours,
-            timerMinutes,
-            timerSeconds,
-            alarmTime,
-            alarmAmPm,
-            isReportSkillLaunch,
-            reportDate,
-            reportWeatherCondition);
+        if (isCircuitSaverLaunch)
+            outboundRules = ["circuit-saver/launch"];
+
+        var entities = isCircuitSaverLaunch
+            ? new Dictionary<string, object?> { ["skill"] = "@be/circuit-saver" }
+            : ReadEntities(
+                turn,
+                messageType,
+                isYesNoTurn && isYesNoIntent,
+                ShouldIncludeCreateDomain(yesNoRule),
+                isWordOfDayLaunch,
+                isGlobalCommand,
+                volumeLevel,
+                isRadioLaunch,
+                isWordOfDayGuess,
+                wordOfDayGuess,
+                radioStation,
+                isClockSkillLaunch,
+                clockDomain,
+                timerHours,
+                timerMinutes,
+                timerSeconds,
+                alarmTime,
+                alarmAmPm,
+                isReportSkillLaunch,
+                reportDate,
+                reportWeatherCondition);
         var isKnowledgeSearchIntent =
             string.Equals(plan.IntentName, "knowledge_search", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(plan.IntentName, "knowledge_search_not_found", StringComparison.OrdinalIgnoreCase) ||
@@ -204,11 +232,13 @@ public sealed class ResponsePlanToSocketMessagesMapper
             isPhotoCreateLaunch ? "@be/create" :
             isClockSkillLaunch ? "@be/clock" :
             isIntroductionsLaunch ? "@be/introductions" :
+            isCircuitSaverLaunch ? "@be/circuit-saver" :
             null;
         var shouldEmitCloudSpeak = emitSkillActions &&
                                    speak is not null &&
                                    !isSkillListenIntent &&
                                    !isPromptEchoIntent &&
+                                   !isCircuitSaverLaunch &&
                                    !(isYesNoIntent && isSkillOwnedYesNoTurn);
         // Pegasus answer LISTEN: skillID="answer", onRobot=false, launch=true, no cloudSkill on wire.
         // Robot remaps skillID → match.cloudSkill and launches @be/nimbus (Thinking_Eye for answer/news).
@@ -312,12 +342,15 @@ public sealed class ResponsePlanToSocketMessagesMapper
                     entities,
                     localOnRobotSkillId ??
                     (isReportSkillLaunch ? "report-skill" : null),
-                    isGlobalCommand ? nluDomain ?? "global_commands" : null),
+                    isCircuitSaverLaunch ? "game" : isGlobalCommand ? nluDomain ?? "global_commands" : null),
                 ["match"] = listenMatch
             }
         };
         if (isAnswerCloudSkill)
             listenPayload["final"] = false;
+        else if (isYesNoIntent && WordOfDayOffer.IsYesNoRule(yesNoRule))
+            // This is the terminal result for the robot's existing local listen.
+            listenPayload["final"] = true;
 
         var skipListenAndEos = session.Metadata.TryGetValue(
                                     SearchThinkingPreludeFactory.PreludeMetadataKey,
@@ -484,20 +517,20 @@ public sealed class ResponsePlanToSocketMessagesMapper
                 125));
         }
 
-        if (isIntroductionsLaunch &&
+        if ((isIntroductionsLaunch || isCircuitSaverLaunch) &&
             !string.Equals(messageType, "CLIENT_NLU", StringComparison.OrdinalIgnoreCase))
         {
             messages.Add(new SocketReplyPlan(
                 JsonSerializer.Serialize(BuildSkillRedirectPayload(
                     transId,
-                    "@be/introductions",
+                    localOnRobotSkillId!,
                     outboundIntent,
                     outboundAsrText,
                     outboundRules,
                     entities)),
                 cloudSpeakDelayMs));
             messages.Add(new SocketReplyPlan(
-                JsonSerializer.Serialize(BuildCompletionOnlySkillPayload(transId, "@be/introductions")),
+                JsonSerializer.Serialize(BuildCompletionOnlySkillPayload(transId, localOnRobotSkillId!)),
                 125));
         }
 
@@ -622,27 +655,31 @@ public sealed class ResponsePlanToSocketMessagesMapper
         ];
     }
 
-    private static IReadOnlyList<SocketReplyPlan> MapUnmatchedWordOfDayFollowUp(
-        string transId, string localRule, string transcript)
+    private static IReadOnlyList<SocketReplyPlan> MapRobotSkillFollowUp(
+        string transId, string localRule, string transcript, string intent,
+        IReadOnlyDictionary<string, object?> entities, string? skillId = null, bool final = false)
     {
+        var data = new Dictionary<string, object>
+        {
+            ["asr"] = new { confidence = 0.95, final = true, text = transcript },
+            ["nlu"] = new { confidence = 0.95, intent, rules = new[] { localRule }, entities }
+        };
+        var reply = new Dictionary<string, object>
+        {
+            ["type"] = "LISTEN",
+            ["transID"] = transId,
+            ["data"] = data
+        };
+        if (skillId is not null)
+        {
+            data["match"] = new { skillID = skillId, launch = false, onRobot = true };
+        }
+        if (final || skillId is not null)
+            reply["final"] = true;
+
         return
         [
-            new SocketReplyPlan(JsonSerializer.Serialize(new
-            {
-                type = "LISTEN",
-                transID = transId,
-                data = new
-                {
-                    asr = new { confidence = 0.95, final = true, text = transcript },
-                    nlu = new
-                    {
-                        confidence = 0.95,
-                        intent = string.Empty,
-                        rules = new[] { localRule },
-                        entities = new Dictionary<string, object?>()
-                    }
-                }
-            })),
+            new SocketReplyPlan(JsonSerializer.Serialize(reply)),
             new SocketReplyPlan(JsonSerializer.Serialize(new
             {
                 type = "EOS",
@@ -656,6 +693,10 @@ public sealed class ResponsePlanToSocketMessagesMapper
 
     public static IReadOnlyList<SocketReplyPlan> MapNoInput(string transId, IReadOnlyList<string> rules)
     {
+        if (rules.Count == 1 && WordOfDayOffer.IsYesNoRule(rules[0]))
+            return MapRobotSkillFollowUp(transId, rules[0], string.Empty, string.Empty,
+                new Dictionary<string, object?>(), final: true);
+
         return
         [
             new SocketReplyPlan(JsonSerializer.Serialize(new
@@ -846,7 +887,8 @@ public sealed class ResponsePlanToSocketMessagesMapper
     {
         return rule.StartsWith("tutorial/", StringComparison.OrdinalIgnoreCase) ||
                string.Equals(rule, "create/is_it_a_keeper", StringComparison.OrdinalIgnoreCase) ||
-               string.Equals(rule, "surprises-date/offer_date_fact", StringComparison.OrdinalIgnoreCase);
+               string.Equals(rule, "surprises-date/offer_date_fact", StringComparison.OrdinalIgnoreCase) ||
+               WordOfDayOffer.IsYesNoRule(rule);
     }
 
     private static string? ReadYesNoRule(TurnContext turn)
@@ -966,15 +1008,19 @@ public sealed class ResponsePlanToSocketMessagesMapper
             : isJoke
                 ? $"<speak><es cat='happy' filter='!ssa-only, !sfx-only' endNeutral='true'>{EscapeXmlText(speak.Text)}</es></speak>"
                 : $"<speak><es cat='neutral' filter='!ssa-only, !sfx-only' endNeutral='true'>{EscapeXmlText(speak.Text)}</es></speak>");
-        var mimId = ReadPayloadString(skillPayload, "mim_id") ?? (isJoke ? "runtime-joke" : "runtime-chat");
+        // The native joke skill expects the runtime IDs, including for an authored joke.
+        var nativeJoke = string.Equals(skillId, "@be/joke", StringComparison.OrdinalIgnoreCase);
+        var mimId = nativeJoke ? "runtime-joke" :
+            ReadPayloadString(skillPayload, "mim_id") ?? (isJoke ? "runtime-joke" : "runtime-chat");
         var mimType = ReadPayloadString(skillPayload, "mim_type") ?? "announcement";
-        var promptId = ReadPayloadString(skillPayload, "prompt_id") ?? "RUNTIME_PROMPT";
+        var promptId = nativeJoke ? "RUNTIME_PROMPT" :
+            ReadPayloadString(skillPayload, "prompt_id") ?? "RUNTIME_PROMPT";
         var promptSubCategory = ReadPayloadString(skillPayload, "prompt_sub_category") ?? "AN";
         var listenContexts = ReadPayloadStringArray(skillPayload, "listen_contexts");
         var listenAsrHints = ReadPayloadStringArray(skillPayload, "listen_asr_hints");
         var playConfig = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
         {
-            ["esml"] = esml,
+            ["esml"] = FormatStockAnimationFilters(esml),
             ["meta"] = new
             {
                 prompt_id = promptId,
@@ -1035,10 +1081,20 @@ public sealed class ResponsePlanToSocketMessagesMapper
                            skillPayload.TryGetValue("news_sections", out var newsSectionsRaw)
             ? ReadPayloadObjectArray(newsSectionsRaw!)
             : [];
+        var compoundSections = skillPayload is not null &&
+                               skillPayload.TryGetValue("compound_sections", out var compoundSectionsRaw)
+            ? ReadPayloadObjectArray(compoundSectionsRaw!)
+            : [];
         var usePersonalReportSequence = isPersonalReport && personalReportSections.Length > 1;
         var useNewsSequence = isNewsSkill && newsSections.Length > 1;
 
-        if (weatherHiLoView is not null)
+        if (compoundSections.Length is 2 or 3)
+        {
+            useSequence = true;
+            jcpConfig["children"] = BuildReportSequenceChildren(compoundSections, null,
+                "cloudy", promptSubCategory, mimId, mimType, "Compound");
+        }
+        else if (weatherHiLoView is not null)
         {
             var resolvedGuiContext = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
             {
@@ -1090,7 +1146,7 @@ public sealed class ResponsePlanToSocketMessagesMapper
             {
                 useSequence = true;
                 var weatherIcon = ReadPayloadString(skillPayload, "weather_icon") ?? "cloudy";
-                jcpConfig["children"] = BuildPersonalReportSequenceChildren(
+                jcpConfig["children"] = BuildReportSequenceChildren(
                     personalReportSections,
                     weatherHiLoView,
                     weatherIcon,
@@ -1112,7 +1168,7 @@ public sealed class ResponsePlanToSocketMessagesMapper
         {
             // Personal report without a weather GUI still benefits from sectioned SLIMs.
             useSequence = true;
-            jcpConfig["children"] = BuildPersonalReportSequenceChildren(
+            jcpConfig["children"] = BuildReportSequenceChildren(
                 personalReportSections,
                 null,
                 "cloudy",
@@ -1124,7 +1180,7 @@ public sealed class ResponsePlanToSocketMessagesMapper
         {
             // Standalone news: Intro + one Headline SLIM per story (Pegasus NewsMimLogic order).
             useSequence = true;
-            jcpConfig["children"] = BuildPersonalReportSequenceChildren(
+            jcpConfig["children"] = BuildReportSequenceChildren(
                 newsSections,
                 null,
                 "cloudy",
@@ -1483,13 +1539,14 @@ public sealed class ResponsePlanToSocketMessagesMapper
         };
     }
 
-    private static IReadOnlyList<object> BuildPersonalReportSequenceChildren(
+    private static IReadOnlyList<object> BuildReportSequenceChildren(
         IReadOnlyList<IDictionary<string, object?>> sections,
         object? weatherHiLoView,
         string weatherIcon,
         string promptSubCategory,
         string mimId,
-        string mimType)
+        string mimType,
+        string promptPrefix = "PersonalReport")
     {
         var children = new List<object>(sections.Count);
         for (var index = 0; index < sections.Count; index += 1)
@@ -1497,10 +1554,12 @@ public sealed class ResponsePlanToSocketMessagesMapper
             var section = sections[index];
             var kind = ReadPayloadString(section, "kind") ?? $"section{index + 1}";
             var text = ReadPayloadString(section, "text");
-            if (string.IsNullOrWhiteSpace(text)) continue;
+            var suppliedEsml = ReadPayloadString(section, "esml");
+            if (string.IsNullOrWhiteSpace(text) && string.IsNullOrWhiteSpace(suppliedEsml)) continue;
 
             var isWeatherSection = string.Equals(kind, "kickoff_weather", StringComparison.OrdinalIgnoreCase) ||
-                                   string.Equals(kind, "weather", StringComparison.OrdinalIgnoreCase);
+                                   string.Equals(kind, "weather", StringComparison.OrdinalIgnoreCase) ||
+                                   string.Equals(kind, "weather_tomorrow", StringComparison.OrdinalIgnoreCase);
             var animCat = ReadPayloadString(section, "anim_cat");
             var animMeta = ReadPayloadString(section, "anim_meta");
             if (isWeatherSection && string.IsNullOrWhiteSpace(animCat))
@@ -1517,18 +1576,19 @@ public sealed class ResponsePlanToSocketMessagesMapper
                             string.Equals(animCat, "commute", StringComparison.OrdinalIgnoreCase)
                 ? "0.75"
                 : "0.35";
-            var esml = !string.IsNullOrWhiteSpace(animCat) && !string.IsNullOrWhiteSpace(animMeta)
-                ? $"<speak><anim cat='{EscapeXml(animCat)}' meta='{EscapeXml(animMeta)}' nonBlocking='true' /><break size='{animBreak}'/><es cat='neutral' filter='!ssa-only, !sfx-only' endNeutral='true'>{EscapeXml(text)}</es></speak>"
-                : $"<speak><es cat='neutral' filter='!ssa-only, !sfx-only' endNeutral='true'>{EscapeXml(text)}</es></speak>";
+            var esml = suppliedEsml ??
+                (!string.IsNullOrWhiteSpace(animCat) && !string.IsNullOrWhiteSpace(animMeta)
+                ? $"<speak><anim cat='{EscapeXml(animCat)}' meta='{EscapeXml(animMeta)}' nonBlocking='true' /><break size='{animBreak}'/><es cat='neutral' filter='!ssa-only, !sfx-only' endNeutral='true'>{EscapeXml(text ?? string.Empty)}</es></speak>"
+                : $"<speak><es cat='neutral' filter='!ssa-only, !sfx-only' endNeutral='true'>{EscapeXml(text ?? string.Empty)}</es></speak>");
 
             var config = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
             {
                 ["play"] = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
                 {
-                    ["esml"] = esml,
+                    ["esml"] = FormatStockAnimationFilters(esml),
                     ["meta"] = new
                     {
-                        prompt_id = $"PersonalReport{promptLabel}_AN_01",
+                        prompt_id = $"{promptPrefix}{promptLabel}_AN_01",
                         prompt_sub_category = promptSubCategory,
                         mim_id = mimId,
                         mim_type = mimType
@@ -1544,8 +1604,14 @@ public sealed class ResponsePlanToSocketMessagesMapper
                                     isNewsSection ||
                                     TryReadPayloadInt(section, "hold_timeout") is > 0;
 
-            if (isWeatherSection && weatherHiLoView is not null)
-                AttachPausedGuiView(config, "weatherHiLo", weatherHiLoView);
+            if (isWeatherSection)
+            {
+                var view = section.TryGetValue("weather_payload", out var sectionWeather)
+                    ? BuildWeatherHiLoView(ConvertObjectToDictionary(sectionWeather),
+                        kind == "weather_tomorrow" ? "weatherTempViewTomorrow" : "weatherTempView")
+                    : weatherHiLoView;
+                if (view is not null) AttachPausedGuiView(config, "weatherHiLo", view);
+            }
 
             if (shouldHoldSection)
             {
@@ -1816,7 +1882,7 @@ public sealed class ResponsePlanToSocketMessagesMapper
         return dictionary;
     }
 
-    private static object? BuildWeatherHiLoView(IDictionary<string, object?>? payload)
+    private static object? BuildWeatherHiLoView(IDictionary<string, object?>? payload, string viewId = "weatherTempView")
     {
         if (!TryReadPayloadBool(payload, "weather_view_enabled")) return null;
 
@@ -1843,7 +1909,7 @@ public sealed class ResponsePlanToSocketMessagesMapper
             ["viewConfig"] = new
             {
                 type = "View",
-                id = "weatherTempView",
+                id = viewId,
                 category = "gui"
             },
             ["open"] = new

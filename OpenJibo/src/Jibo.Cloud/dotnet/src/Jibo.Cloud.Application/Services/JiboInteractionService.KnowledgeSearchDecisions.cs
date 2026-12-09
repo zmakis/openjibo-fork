@@ -1,28 +1,30 @@
 using Jibo.Cloud.Application.Abstractions;
+using Jibo.Runtime.Abstractions;
 
 namespace Jibo.Cloud.Application.Services;
 
 public sealed partial class JiboInteractionService
 {
     private async Task<JiboInteractionDecision> BuildChatFallbackDecisionAsync(
+        TurnContext turn,
         JiboExperienceCatalog catalog,
         string transcript,
         string lowered,
         string? chitchatEmotion,
         string? preferredName,
+        GreetingPresenceProfile greetingPresence,
         CancellationToken cancellationToken)
     {
-        var emotionDecision = ChitchatStateMachine.TryBuildChatEmotionDecision(
-            lowered,
-            catalog,
-            randomizer,
-            chitchatEmotion,
-            preferredName);
-        if (emotionDecision is not null) return emotionDecision;
+        var command = NormalizeCommandPhrase(transcript);
+        var request = TranscriptTextNormalizer.StripTrailingCourtesyWords(command);
+        if (!PegasusQuipRoutes.IsTopicOpinionQuestion(request) &&
+            ChitchatStateMachine.TryBuildChatEmotionDecision(
+                lowered, catalog, randomizer, chitchatEmotion, preferredName) is { } emotion)
+            return emotion;
 
-        var isQuestion = TranscriptHeuristics.IsLikelyQuestion(transcript) ||
-                         TranscriptHeuristics.IsLikelyQuestion(NormalizeCommandPhrase(transcript));
-        if (!isQuestion)
+        var searchFallback = PegasusQuipRoutes.ResolveSearchFallback(request);
+        var isQuestion = TranscriptHeuristics.IsLikelyQuestion(transcript) || TranscriptHeuristics.IsLikelyQuestion(command);
+        if (!isQuestion && searchFallback is null)
         {
             // Fallback: send unrecognised sentences of 2+ words to the AI instead of answering
             // "I don't understand", so short requests like "flip a coin" or "happy birthday"
@@ -79,6 +81,13 @@ public sealed partial class JiboInteractionService
                 return searchDecision!;
         }
 
+        if (searchFallback is not null && PegasusQuipRoutes.GetMimId(searchFallback) is { } fallbackMim)
+        {
+            var (speakerName, speakerIsLoopOwner) = ResolvePegasusReplySpeaker(turn, fallbackMim, greetingPresence);
+            return BuildPerformanceDecision(catalog, searchFallback, "I couldn't find that information.",
+                fallbackMim, speakerName: speakerName, speakerIsLoopOwner: speakerIsLoopOwner);
+        }
+
         if (isWhoWhatLookup)
         {
             var wikipediaRecheck = await TryLookupWikipediaAsync(
@@ -98,6 +107,13 @@ public sealed partial class JiboInteractionService
 
         if (searchDecision is not null)
             return searchDecision;
+
+        if (LegacyMimScriptedReplyBuilder.TrySelectMimReply(catalog, randomizer, "chat",
+                LegacyMimScriptedReplyBuilder.BuildScriptedContext(), null, "CC_Fallback", [], out var fallback))
+            return ChitchatStateMachine.BuildChatErrorResponseDecision(fallback!.ReplyText, transcript) with
+            {
+                SkillPayload = LegacyMimDecisionMetadata.BuildSkillPayload(fallback)
+            };
 
         return ChitchatStateMachine.BuildChatErrorResponseDecision(
             BuildGenericReply(catalog, transcript, lowered),
@@ -146,6 +162,31 @@ public sealed partial class JiboInteractionService
         {
             return WikipediaSummaryResult.Unavailable();
         }
+    }
+
+    private async Task<JiboInteractionDecision> BuildRelativeCesAttendanceDecisionAsync(
+        JiboExperienceCatalog catalog, PegasusQuipRoutes.CesAttendanceQuestion question,
+        DateTimeOffset? referenceLocalTime, CancellationToken cancellationToken)
+    {
+        var year = (referenceLocalTime ?? DateTimeOffset.UtcNow).Year + question.YearOffset;
+        if (question.YearOffset < 0 && !question.IsForecast && year is 2017 or 2018)
+            return BuildPerformanceDecision(catalog, $"robot_ces_attendance_{year}",
+                $"I don't have a verified attendance figure for C E S in {year}.", $"JF_CESAttendeeCount{year}",
+                referenceLocalTime);
+
+        var query = question.IsForecast
+            ? $"What is the expected attendance at CES in {year}?"
+            : $"How many people attended CES in {year}?";
+        if (knowledgeSearchService?.IsConfigured == true)
+            await EnsureSearchThinkingPreludeAsync(cancellationToken);
+
+        var decision = await TryBuildKnowledgeSearchDecisionAsync(query, cancellationToken);
+        return IsKnowledgeSearchFound(decision)
+            ? decision!
+            : new JiboInteractionDecision(PegasusQuipRoutes.RelativeCesAttendanceIntent,
+                question.IsForecast
+                    ? $"I couldn't find an attendance estimate for C E S in {year}."
+                    : $"I couldn't find a verified attendance figure for C E S in {year}.");
     }
 
     private async Task<JiboInteractionDecision?> TryBuildKnowledgeSearchDecisionAsync(

@@ -1428,6 +1428,18 @@ public sealed class InMemoryCloudStateStore : ICloudStateStore
         return true;
     }
 
+    public IReadOnlyList<string> GetLinkedObservedDeviceIds(string registeredDeviceId)
+    {
+        lock (_syncRoot)
+        {
+            return _devices.Values.Where(device =>
+                    device.HostMappings.TryGetValue("openjibo.boundRegisteredDeviceId", out var targetId) &&
+                    string.Equals(targetId, registeredDeviceId, StringComparison.OrdinalIgnoreCase))
+                .Select(device => device.DeviceId)
+                .ToArray();
+        }
+    }
+
     public bool ClearSessionDeviceBinding(string sessionId)
     {
         if (string.IsNullOrWhiteSpace(sessionId)) return false;
@@ -1654,6 +1666,10 @@ public sealed class InMemoryCloudStateStore : ICloudStateStore
                 if (string.Equals(user.Type, "robot", StringComparison.OrdinalIgnoreCase)) continue;
 
                 var personId = user.Id.Trim();
+                var memberIndex = FindLoopMemberIndexForRosterUser(resolvedLoopId, user, personId);
+                if (memberIndex >= 0 && _loopMembers[memberIndex].Status.Equals("removed", StringComparison.OrdinalIgnoreCase))
+                    continue;
+
                 var firstName = user.FirstName?.Trim();
                 var lastName = user.LastName?.Trim();
                 var nickname = user.Nickname?.Trim();
@@ -1704,7 +1720,7 @@ public sealed class InMemoryCloudStateStore : ICloudStateStore
                 else
                     _people.Add(person);
 
-                UpsertLoopMemberFromLoopUserLocked(resolvedLoopId, user, firstName, lastName, nickname);
+                UpsertLoopMemberFromLoopUserLocked(resolvedLoopId, user, personId, memberIndex, firstName, lastName, nickname);
                 upserted++;
             }
 
@@ -1741,22 +1757,29 @@ public sealed class InMemoryCloudStateStore : ICloudStateStore
         return upserted;
     }
 
+    private int FindLoopMemberIndexForRosterUser(string loopId, LoopUserSnapshot user, string personId)
+    {
+        var index = _loopMembers.FindIndex(member =>
+            member.LoopId.Equals(loopId, StringComparison.OrdinalIgnoreCase) &&
+            member.Id.Equals(personId, StringComparison.OrdinalIgnoreCase));
+        if (index >= 0 || string.IsNullOrWhiteSpace(user.AccountId))
+            return index;
+
+        return _loopMembers.FindIndex(member =>
+            member.LoopId.Equals(loopId, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(member.AccountId, user.AccountId, StringComparison.OrdinalIgnoreCase) &&
+            !member.Type.Equals("robot", StringComparison.OrdinalIgnoreCase));
+    }
+
     private void UpsertLoopMemberFromLoopUserLocked(
         string loopId,
         LoopUserSnapshot user,
+        string personId,
+        int index,
         string? firstName,
         string? lastName,
         string? nickname)
     {
-        var personId = user.Id.Trim();
-        var index = _loopMembers.FindIndex(member =>
-            member.LoopId.Equals(loopId, StringComparison.OrdinalIgnoreCase) &&
-            (member.Id.Equals(personId, StringComparison.OrdinalIgnoreCase) ||
-             (!string.IsNullOrWhiteSpace(user.AccountId) &&
-              member.AccountId is not null &&
-              member.AccountId.Equals(user.AccountId, StringComparison.OrdinalIgnoreCase) &&
-              !string.Equals(member.Type, "robot", StringComparison.OrdinalIgnoreCase))));
-
         var memberType = string.IsNullOrWhiteSpace(user.Type)
             ? (index >= 0 ? _loopMembers[index].Type : "member")
             : user.Type.Trim();
@@ -1886,14 +1909,18 @@ public sealed class InMemoryCloudStateStore : ICloudStateStore
             .ToArray();
     }
 
-    public IdentityGraphSnapshot GetIdentityGraph(string? loopId = null)
+    public IdentityGraphSnapshot GetIdentityGraph(string? loopId = null, DeviceRegistration? scopedRobot = null)
     {
         var useDefaultRobot = string.IsNullOrWhiteSpace(loopId);
         var resolvedLoopId = useDefaultRobot ? ResolveDefaultLoopId() : loopId!.Trim();
         // Preserve legacy single-robot behavior for unscoped protocol callers. Portal callers
         // always pass an explicit session loop and receive that loop's robot.
-        var graphRobot = useDefaultRobot ? _robot : ResolveRobotForLoop(resolvedLoopId);
+        var graphRobot = scopedRobot ?? (useDefaultRobot ? _robot : ResolveRobotForLoop(resolvedLoopId));
         var members = GetLoopMembers(resolvedLoopId);
+        if (scopedRobot is not null)
+            members = members.Where(member =>
+                !member.Type.Equals("robot", StringComparison.OrdinalIgnoreCase) ||
+                MatchesIdentityGraphRobot(member.AccountId, scopedRobot)).ToArray();
         var people = _people
             .Where(person =>
                 person.LoopId.Equals(resolvedLoopId, StringComparison.OrdinalIgnoreCase) &&
@@ -1934,7 +1961,7 @@ public sealed class InMemoryCloudStateStore : ICloudStateStore
 
             if (string.Equals(member.Type, "robot", StringComparison.OrdinalIgnoreCase))
             {
-                var memberRobot = ResolveIdentityGraphRobotMemberDevice(member) ?? graphRobot;
+                var memberRobot = scopedRobot ?? ResolveIdentityGraphRobotMemberDevice(member) ?? graphRobot;
                 var memberRobotId = string.IsNullOrWhiteSpace(memberRobot.RobotId) ? subjectId : memberRobot.RobotId;
 
                 AddIdentityRelationship(relationships, resolvedLoopId, "loop", "served-by", memberRobotId, "robot",
@@ -1969,6 +1996,10 @@ public sealed class InMemoryCloudStateStore : ICloudStateStore
         }
 
         var recognitionObservations = GetRecognitionObservations(resolvedLoopId);
+        if (scopedRobot is not null)
+            recognitionObservations = recognitionObservations
+                .Where(observation => MatchesIdentityGraphRobot(observation.RobotId, scopedRobot)).ToArray();
+
         foreach (var observation in recognitionObservations)
             AddIdentityRelationship(relationships, observation.MemberId, "loop-member",
                 $"{observation.Modality}-recognized-by", observation.RobotId, "robot", resolvedLoopId);
@@ -2008,6 +2039,10 @@ public sealed class InMemoryCloudStateStore : ICloudStateStore
             EvidenceSignals = evidenceSignals
         };
     }
+
+    private static bool MatchesIdentityGraphRobot(string? identity, DeviceRegistration robot) =>
+        string.Equals(identity, robot.DeviceId, StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(identity, robot.RobotId, StringComparison.OrdinalIgnoreCase);
 
     private DeviceRegistration ResolveRobotForLoop(string loopId)
     {
@@ -2114,9 +2149,12 @@ public sealed class InMemoryCloudStateStore : ICloudStateStore
             var index = _loopMembers.FindIndex(m =>
                 m.LoopId.Equals(loopId, StringComparison.OrdinalIgnoreCase) &&
                 m.Id.Equals(memberId, StringComparison.OrdinalIgnoreCase));
-            if (index < 0) return false;
+            if (index < 0 || _loopMembers[index].Status.Equals("removed", StringComparison.OrdinalIgnoreCase))
+                return false;
 
             var existing = _loopMembers[index];
+            _people.RemoveAll(person => person.LoopId.Equals(loopId, StringComparison.OrdinalIgnoreCase) &&
+                                        person.PersonId.Equals(memberId, StringComparison.OrdinalIgnoreCase));
             _loopMembers[index] = new LoopMemberRecord
             {
                 Id = existing.Id,
@@ -2472,7 +2510,8 @@ public sealed class InMemoryCloudStateStore : ICloudStateStore
     public IReadOnlyList<GreetingPresenceRecord> GetGreetingPresences(string? loopId = null)
     {
         var resolvedLoopId = string.IsNullOrWhiteSpace(loopId) ? ResolveDefaultLoopId() : loopId.Trim();
-        return _greetingPresences
+        lock (_syncRoot)
+            return _greetingPresences
             .Where(greeting =>
                 string.Equals(greeting.LoopId, resolvedLoopId, StringComparison.OrdinalIgnoreCase))
             .OrderByDescending(static greeting => greeting.LastGreetedUtc ?? greeting.LastSeenUtc)
@@ -2481,6 +2520,27 @@ public sealed class InMemoryCloudStateStore : ICloudStateStore
     }
 
     public GreetingPresenceRecord UpsertGreetingPresence(GreetingPresenceRecord greetingPresence)
+    {
+        lock (_syncRoot)
+            return UpsertGreetingPresenceCore(greetingPresence, onlyIfNewBirthday: false)!;
+    }
+
+    public bool TryRecordBirthdayGreeting(GreetingPresenceRecord greetingPresence)
+    {
+        if (greetingPresence.LastBirthdayGreetingDate is null)
+            throw new ArgumentException("The local birthday greeting date is required.", nameof(greetingPresence));
+        lock (_syncRoot)
+            return UpsertGreetingPresenceCore(greetingPresence, onlyIfNewBirthday: true) is not null;
+    }
+
+    public void RecordGreetingInteraction(GreetingPresenceRecord presence, DateTimeOffset windowStartUtc)
+    {
+        lock (_syncRoot)
+            UpsertGreetingPresenceCore(presence, onlyIfNewBirthday: false, interactionWindowStart: windowStartUtc);
+    }
+
+    private GreetingPresenceRecord? UpsertGreetingPresenceCore(GreetingPresenceRecord greetingPresence,
+        bool onlyIfNewBirthday, DateTimeOffset? interactionWindowStart = null)
     {
         var resolvedLoopId = string.IsNullOrWhiteSpace(greetingPresence.LoopId)
             ? ResolveDefaultLoopId()
@@ -2491,35 +2551,43 @@ public sealed class InMemoryCloudStateStore : ICloudStateStore
         var normalizedId = string.IsNullOrWhiteSpace(greetingPresence.Id)
             ? $"greeting-presence-{resolvedLoopId}-{Slugify(resolvedPersonId)}"
             : greetingPresence.Id.Trim();
-        var now = DateTimeOffset.UtcNow;
-        var resolvedPresence = new GreetingPresenceRecord
-        {
-            Id = normalizedId,
-            AccountId = string.IsNullOrWhiteSpace(greetingPresence.AccountId)
-                ? _account.AccountId
-                : greetingPresence.AccountId.Trim(),
-            LoopId = resolvedLoopId,
-            PersonId = resolvedPersonId,
-            SpeakerId =
-                string.IsNullOrWhiteSpace(greetingPresence.SpeakerId) ? null : greetingPresence.SpeakerId.Trim(),
-            PreferredName = string.IsNullOrWhiteSpace(greetingPresence.PreferredName)
-                ? null
-                : greetingPresence.PreferredName.Trim(),
-            LastSeenUtc = greetingPresence.LastSeenUtc == default ? now : greetingPresence.LastSeenUtc,
-            LastGreetedUtc = greetingPresence.LastGreetedUtc,
-            LastGreetingRoute = string.IsNullOrWhiteSpace(greetingPresence.LastGreetingRoute)
-                ? null
-                : greetingPresence.LastGreetingRoute.Trim(),
-            LastGreetingIntent = string.IsNullOrWhiteSpace(greetingPresence.LastGreetingIntent)
-                ? null
-                : greetingPresence.LastGreetingIntent.Trim(),
-            CreatedUtc = greetingPresence.CreatedUtc == default ? now : greetingPresence.CreatedUtc,
-            UpdatedUtc = now
-        };
-
         var existingIndex = _greetingPresences.FindIndex(existing =>
             string.Equals(existing.LoopId, resolvedLoopId, StringComparison.OrdinalIgnoreCase) &&
             string.Equals(existing.PersonId, resolvedPersonId, StringComparison.OrdinalIgnoreCase));
+        var previous = existingIndex >= 0 ? _greetingPresences[existingIndex] : null;
+        var previousBirthday = previous?.LastBirthdayGreetingDate;
+        if (onlyIfNewBirthday && previousBirthday >= greetingPresence.LastBirthdayGreetingDate)
+            return null;
+        if (interactionWindowStart is not null && previous?.LastSeenUtc >= interactionWindowStart)
+            return null;
+
+        var now = DateTimeOffset.UtcNow;
+        var lastSeenUtc = greetingPresence.LastSeenUtc == default ? now : greetingPresence.LastSeenUtc;
+        var greeting = interactionWindowStart is not null ? previous ?? greetingPresence : greetingPresence;
+        var resolvedPresence = new GreetingPresenceRecord
+        {
+            Id = previous?.Id ?? normalizedId,
+            AccountId = string.IsNullOrWhiteSpace(greeting.AccountId)
+                ? _account.AccountId
+                : greeting.AccountId.Trim(),
+            LoopId = resolvedLoopId,
+            PersonId = resolvedPersonId,
+            SpeakerId = string.IsNullOrWhiteSpace(greeting.SpeakerId) ? null : greeting.SpeakerId.Trim(),
+            PreferredName = string.IsNullOrWhiteSpace(greeting.PreferredName)
+                ? null
+                : greeting.PreferredName.Trim(),
+            LastSeenUtc = previous?.LastSeenUtc > lastSeenUtc ? previous.LastSeenUtc : lastSeenUtc,
+            LastGreetedUtc = greeting.LastGreetedUtc,
+            LastBirthdayGreetingDate = onlyIfNewBirthday ? greetingPresence.LastBirthdayGreetingDate : previousBirthday,
+            LastGreetingRoute = string.IsNullOrWhiteSpace(greeting.LastGreetingRoute)
+                ? null
+                : greeting.LastGreetingRoute.Trim(),
+            LastGreetingIntent = string.IsNullOrWhiteSpace(greeting.LastGreetingIntent)
+                ? null
+                : greeting.LastGreetingIntent.Trim(),
+            CreatedUtc = previous?.CreatedUtc ?? (greetingPresence.CreatedUtc == default ? now : greetingPresence.CreatedUtc),
+            UpdatedUtc = now
+        };
 
         if (existingIndex >= 0)
             _greetingPresences[existingIndex] = resolvedPresence;

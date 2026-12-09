@@ -6,6 +6,7 @@ public sealed partial class JiboInteractionService
 {
     private static string ResolveSemanticIntentCore(
         string loweredTranscript,
+        string sourceTranscript,
         DateTimeOffset? referenceLocalTime,
         string? clientIntent,
         IReadOnlyList<string> clientRules,
@@ -37,14 +38,23 @@ public sealed partial class JiboInteractionService
                 "snapshot" => "snapshot",
                 "photobooth" => "photobooth",
                 "gallery" or "photo-gallery" or "photos" => "photo_gallery",
+                "circuit-saver" => "circuit_saver",
                 _ => "chat"
             };
+
+        if (string.Equals(clientIntent, "launchGame", StringComparison.OrdinalIgnoreCase) &&
+            clientEntities.TryGetValue("skill", out var gameSkill) &&
+            string.Equals(gameSkill, "@be/circuit-saver", StringComparison.OrdinalIgnoreCase))
+            return "circuit_saver";
 
         var yesNoRule = ReadPrimaryYesNoRule(clientRules, listenRules);
         if (!string.IsNullOrWhiteSpace(pendingProactivityOffer) &&
             string.Equals(pendingProactivityOffer, "pizza_fact", StringComparison.OrdinalIgnoreCase))
         {
-            if (IsAffirmativeReply(loweredTranscript)) return "proactive_pizza_fact";
+            if (IsAffirmativeReply(loweredTranscript) ||
+                PegasusQuipRoutes.IsSurpriseSharingFollowUp(
+                    TranscriptTextNormalizer.StripTrailingCourtesyWords(NormalizeCommandPhrase(loweredTranscript))))
+                return "proactive_pizza_fact";
 
             if (IsNegativeReply(loweredTranscript)) return "proactive_offer_declined";
         }
@@ -56,15 +66,24 @@ public sealed partial class JiboInteractionService
         if (TranscriptHeuristics.IsLikelySkillOfferPromptEcho(loweredTranscript))
             return isYesNoTurn || isSkillOwnedListen ? "skill_listen" : "prompt_echo";
 
+        if (WordOfDayOffer.IsYesNoRule(yesNoRule) &&
+            WordOfDayOffer.IsCancellation(NormalizeCommandPhrase(loweredTranscript)))
+            return "no";
+
+        if (isSkillOwnedListen && WordOfDayOffer.IsSurpriseRule(yesNoRule) &&
+            ((loweredTranscript.Length == 0 && string.Equals(clientIntent, "whatsThat", StringComparison.OrdinalIgnoreCase)) ||
+             WordOfDayOffer.IsTutorialReply(loweredTranscript)))
+            return WordOfDayOffer.TutorialIntent;
+
         if (isYesNoTurn)
         {
             var yesNoReply = TryClassifyYesNoReply(NormalizeCommandPhrase(loweredTranscript));
             switch (yesNoReply)
             {
                 case YesNoReply.Affirmative:
-                    return ResolveAffirmativeYesNoIntent(yesNoRule);
+                    return "yes";
                 case YesNoReply.Negative:
-                    return ResolveNegativeYesNoIntent(yesNoRule);
+                    return "no";
                 case YesNoReply.Ambiguous:
                     return "yes_no_clarify";
             }
@@ -82,9 +101,35 @@ public sealed partial class JiboInteractionService
         if (IsVerifyMeRequest(loweredTranscript)) return "verify_me";
 
         var spokenRequest = NormalizeCommandPhrase(loweredTranscript);
-        var quip = PegasusQuipRoutes.Resolve(
-            TranscriptTextNormalizer.StripTrailingCourtesyWords(spokenRequest), clientIntent, clientEntities);
-        if (quip is not null) return quip;
+        // A full calculation stays in math even if the legacy parser emits a general math intent.
+        if ((string.Equals(clientIntent, "requestDivideByZero", StringComparison.OrdinalIgnoreCase) ||
+             string.Equals(clientIntent, "requestDoMath", StringComparison.OrdinalIgnoreCase)) &&
+            MathCommandParser.TryParse(loweredTranscript, out _))
+            return "math_query";
+
+        var quipPhrase = spokenRequest is "thanks" or "thank you"
+            ? spokenRequest
+            : TranscriptTextNormalizer.StripTrailingCourtesyWords(spokenRequest);
+        if (quipPhrase.Length == 0 && TranscriptTextNormalizer.StripLeadingWakePhrase(loweredTranscript) == "please")
+            quipPhrase = "please";
+        var quip = PegasusQuipRoutes.Resolve(quipPhrase, clientIntent, clientEntities);
+        if (quip is not null && (quip != "robot_user_does_not_know" ||
+            !(wordOfDayPuzzleTurn || isSkillOwnedListen || isYesNoTurn || isTimerValueTurn || isAlarmValueTurn)))
+        {
+            if (quip is not ("robot_user_likes_people_of_nationality" or "robot_user_dislikes_people_of_nationality" or
+                "robot_user_likes_a_drug" or "robot_clarifies_mary_jane") &&
+                string.Equals(clientIntent, "userLikesThing", StringComparison.OrdinalIgnoreCase) &&
+                (IsPreferenceSetStatement(loweredTranscript) || IsPreferenceSetAttempt(loweredTranscript)))
+                return "memory_set_preference";
+            return quip;
+        }
+
+        if (!isSkillOwnedListen && !isYesNoTurn && !isTimerValueTurn && !isAlarmValueTurn &&
+            PegasusQuipRoutes.ResolveGuestIntroduction(quipPhrase,
+                string.Equals(clientIntent, "enrollment", StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(clientEntities.GetValueOrDefault("style"), "RequestToMeet", StringComparison.OrdinalIgnoreCase))
+                is { } guestIntroduction)
+            return guestIntroduction;
 
         if (HomeAssistantLightCommandParser.TryParse(loweredTranscript, out var lightCommand))
             return lightCommand.Action == HomeAssistantLightCommandParser.LightAction.On
@@ -132,7 +177,30 @@ public sealed partial class JiboInteractionService
         if (IsUserBirthdayRecallQuestion(loweredTranscript) || IsUserBirthdayRecallAttempt(loweredTranscript))
             return "memory_get_birthday";
 
-        if (IsRobotBirthdayQuestion(loweredTranscript)) return "robot_birthday";
+        if (PegasusQuipRoutes.ResolveSpokenUserAge(spokenRequest) is { } ageIntent)
+            return ageIntent;
+        if (string.Equals(clientIntent, "howDescriptorIsPerson", StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(clientEntities.GetValueOrDefault("Person"), "User", StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(clientEntities.GetValueOrDefault("GeneralDescriptor"), "Old", StringComparison.OrdinalIgnoreCase))
+            return clientEntities.GetValueOrDefault("Unit")?.ToLowerInvariant() switch
+            {
+                "minute" => "robot_user_age_minutes",
+                "second" => "robot_user_age_seconds",
+                _ => "robot_user_age"
+            };
+
+        if (PegasusQuipRoutes.IsSpokenBirthdayAnnouncement(spokenRequest) ||
+            (string.Equals(clientIntent, "eventIsAtTime", StringComparison.OrdinalIgnoreCase) &&
+             string.Equals(clientEntities.GetValueOrDefault("Event"), "UserBirthday", StringComparison.OrdinalIgnoreCase) &&
+             string.Equals(clientEntities.GetValueOrDefault("Timeframe"), "Today", StringComparison.OrdinalIgnoreCase)))
+            return "user_birthday_today";
+
+        if (IsRobotBirthdayQuestion(loweredTranscript) ||
+            (string.Equals(clientIntent, "whenIsEvent", StringComparison.OrdinalIgnoreCase) &&
+             string.Equals(clientEntities.GetValueOrDefault("Holiday"), "JiboBirthday", StringComparison.OrdinalIgnoreCase)))
+            return "robot_birthday";
+
+        if (PegasusQuipRoutes.IsWakeUpTimeQuestion(quipPhrase)) return "robot_when_wakes_up";
 
         if (string.Equals(clientIntent, "askForTime", StringComparison.OrdinalIgnoreCase)) return "time";
 
@@ -245,25 +313,18 @@ public sealed partial class JiboInteractionService
             return canAction.ToLowerInvariant() switch
             {
                 "dream" => "robot_can_dream",
-                "exercise" => "robot_can_exercise",
-                "fly" => "robot_can_fly",
                 "learn" => "robot_can_learn",
                 "laugh" => "robot_can_laugh",
                 "read" => "robot_can_read",
                 "hear" => "robot_can_hear",
                 "talk" => "robot_can_talk",
                 "see" => "robot_can_see",
-                "wink" => "robot_can_wink",
-                "move" => "robot_can_move",
                 "work" => "robot_can_work",
                 "breathe" => "robot_can_breathe",
                 "gettired" => "robot_can_get_tired",
                 "haveemotions" => "robot_can_have_emotions",
                 "whistle" => "robot_can_whistle",
-                "cook" => "robot_can_cook",
                 "makecoffee" => "robot_can_make_coffee",
-                "makebreakfast" => "robot_can_make_breakfast",
-                "jump" => "robot_can_jump",
                 "walk" => "robot_can_walk",
                 "walkdog" => "robot_can_walk_dog",
                 "watchmovie" => "robot_can_watch_movies",
@@ -354,6 +415,18 @@ public sealed partial class JiboInteractionService
                 "open word of a day"))
             return "word_of_the_day";
 
+        if (NormalizeControlRequest(loweredTranscript) is
+            "circuit saver" or "circuit saver game" or "circuit saving game" or "circuits saver" or
+            "play circuit saver" or "play circuit saver game" or "play the circuit saver game" or
+            "play your circuit saver game" or "play the circuit saver" or "play circuit saver with me" or
+            "start circuit saver" or "start circuit saver game" or "open circuit saver" or "launch circuit saver" or
+            "let's play circuit saver" or "let s play circuit saver" or "can we play circuit saver" or
+            "i wanna play circuit saver" or "i want to play circuit saver" or
+            "let's play" or "let s play" or "let's play a game" or "let s play a game" or "play a game" or
+            "let's play that game with the circuit board" or "let s play that game with the circuit board" or
+            "load the game with the electron things" or "open the circuits game" or "wanna play circuit game")
+            return "circuit_saver";
+
         if (wordOfDayPuzzleTurn && !string.IsNullOrWhiteSpace(loweredTranscript)) return "word_of_the_day_guess";
 
         if (MatchesAny(
@@ -376,6 +449,9 @@ public sealed partial class JiboInteractionService
                 "what joke do you like best"))
             return "robot_favorite_joke";
 
+        if (PegasusQuipRoutes.IsClassicFunFactRequest(quipPhrase))
+            return "classic_fun_fact";
+
         if (spokenRequest == "tell me a fact" ||
             (string.Equals(clientIntent, "requestTellJiboContent", StringComparison.OrdinalIgnoreCase) &&
              clientEntities.TryGetValue("JiboContent", out var factContent) &&
@@ -390,13 +466,10 @@ public sealed partial class JiboInteractionService
                 "useless fact"))
             return "fun_fact";
 
-        if (MatchesAny(
-                loweredTranscript,
-                "joke",
-                "knock knock",
-                "nock nock",
-                "funny",
-                "make me laugh")) return "joke";
+        if (PegasusQuipRoutes.IsSpokenJokeRequest(spokenRequest) || spokenRequest == "funny" ||
+            (string.Equals(clientIntent, "requestTellJiboContent", StringComparison.OrdinalIgnoreCase) &&
+             string.Equals(clientEntities.GetValueOrDefault("JiboContent"), "Joke", StringComparison.OrdinalIgnoreCase)))
+            return "joke";
 
         if (MatchesAny(
                 loweredTranscript,
@@ -428,8 +501,8 @@ public sealed partial class JiboInteractionService
                 "what's the cloud version"))
             return "cloud_version";
 
-        if (MatchesAny(loweredTranscript, "do you like football", "do you like football teams"))
-            return "robot_favorite_football_team";
+        if (PegasusQuipRoutes.ResolveSpokenFavoriteTeamQuestion(quipPhrase) is { } favoriteTeam)
+            return favoriteTeam;
 
         if (IsPreferenceSetStatement(loweredTranscript) || IsPreferenceSetAttempt(loweredTranscript))
             return "memory_set_preference";
@@ -460,7 +533,9 @@ public sealed partial class JiboInteractionService
         if (TryResolveRadioGenre(loweredTranscript) is not null) return "radio_genre";
 
         if (TryResolveVolumeLevel(loweredTranscript) is not null ||
-            clientEntities.ContainsKey("volumeLevel"))
+            (string.Equals(clientIntent, "volumeToValue", StringComparison.OrdinalIgnoreCase) &&
+             loweredTranscript is "" or "volumetovalue" &&
+             ResolveVolumeLevel(loweredTranscript, clientEntities) is not null))
             return "volume_to_value";
 
         if (IsVolumeQueryRequest(loweredTranscript)) return "volume_query";
@@ -499,42 +574,28 @@ public sealed partial class JiboInteractionService
                 "turn off timer"))
             return "timer_delete";
 
-        if (MatchesAny(
-                loweredTranscript,
-                "stop moving",
-                "stop moving please",
-                "stop moving around",
-                "don't move",
-                "do not move"))
+        var controlRequest = NormalizeControlRequest(loweredTranscript);
+        var parsedStopIntent = controlRequest.Length == 0 ? clientIntent : null;
+        if (string.Equals(parsedStopIntent, "requestStopMoving", StringComparison.OrdinalIgnoreCase) ||
+            controlRequest is "stop moving" or "stop moving around" or "don't move" or "don t move" or "do not move")
             return "request_stop_moving";
 
-        if (MatchesAny(
-                loweredTranscript,
-                "stop making that noise",
-                "stop making noise",
-                "don't make that noise",
-                "do not make that noise",
-                "stop that noise"))
+        if (string.Equals(parsedStopIntent, "requestStopMakingThatNoise", StringComparison.OrdinalIgnoreCase) ||
+            controlRequest is "stop making that noise" or "stop making noise" or "stop making those noises" or
+                "don't make that noise" or "don t make that noise" or "do not make that noise" or "stop that noise")
             return "request_stop_making_that_noise";
 
-        if (MatchesAny(
-                loweredTranscript,
-                "stop ignoring me",
-                "don't ignore me",
-                "do not ignore me",
-                "stop ignoring us",
-                "don't ignore us"))
+        if (string.Equals(parsedStopIntent, "requestStopIgnoreUser", StringComparison.OrdinalIgnoreCase) ||
+            controlRequest is "stop ignoring me" or "don't ignore me" or "don t ignore me" or
+                "do not ignore me" or "stop ignoring us" or "don't ignore us" or "don t ignore us")
             return "request_stop_ignoring_me";
 
-        if (MatchesAny(
-                loweredTranscript,
-                "stop staring",
-                "stop staring at me",
-                "stop looking at me",
-                "stop looking"))
+        if (string.Equals(parsedStopIntent, "requestStopStaring", StringComparison.OrdinalIgnoreCase) ||
+            controlRequest is "stop staring" or "stop staring at me" or "stop staring at us" or
+                "stop looking at me" or "stop looking" or "don't stare at me" or "don t stare at me" or "do not stare at me")
             return "request_stop_staring";
 
-        if (IsGlobalStopRequest(loweredTranscript, clientIntent, clientEntities)) return "stop";
+        if (IsGlobalStopRequest(controlRequest, parsedStopIntent, clientEntities)) return "stop";
 
         if (TryParseAlarmValue(loweredTranscript, isAlarmValueTurn, referenceLocalTime) is not null)
             return "alarm_value";
@@ -564,7 +625,9 @@ public sealed partial class JiboInteractionService
         if (MatchesAny(
                 loweredTranscript,
                 "when do you sleep",
+                "when do you go to sleep",
                 "what time do you sleep",
+                "what time do you go to sleep",
                 "when is your bedtime"))
             return "robot_when_do_you_sleep";
 
@@ -582,13 +645,42 @@ public sealed partial class JiboInteractionService
 
         if (IsSleepCommand(loweredTranscript)) return "sleep";
 
-        if (IsWakeUpCommand(loweredTranscript)) return "wake_up";
+        if (IsWakeUpCommand(loweredTranscript) ||
+            (spokenRequest.Length == 0 && string.Equals(clientIntent, "requestWakeUp", StringComparison.OrdinalIgnoreCase)))
+            return "wake_up";
 
         if ((isYesNoTurn || isSkillOwnedListen) &&
             !isTimerValueTurn &&
             !isAlarmValueTurn &&
             !wordOfDayPuzzleTurn)
             return "skill_listen";
+
+        if (!isSkillOwnedListen && !isYesNoTurn && !isTimerValueTurn && !isAlarmValueTurn)
+        {
+            var followUp = TranscriptTextNormalizer.StripTrailingCourtesyWords(spokenRequest);
+            if (followUp is "continue" or "go on" or "keep going" or "carry on" ||
+                (followUp.Length == 0 && string.Equals(clientIntent, "requestContinue", StringComparison.OrdinalIgnoreCase)))
+                return "robot_idle_continue";
+            if (followUp is "repeat" or "what did you just say" or "what did you say" or "come again" or
+                "say that again" or "say it again" or "can you say that again" or "could you say that again" or
+                "repeat yourself" or "can you repeat yourself" or "could you repeat yourself" ||
+                (followUp.Length == 0 && string.Equals(clientIntent, "requestRepeat", StringComparison.OrdinalIgnoreCase)))
+                return "robot_idle_repeat";
+            if (followUp == "say what" ||
+                (followUp.Length == 0 &&
+                 string.Equals(clientIntent, "partialRecognition", StringComparison.OrdinalIgnoreCase) &&
+                 string.Equals(clientEntities.GetValueOrDefault("RecognizedPhrase"), "SayWhat", StringComparison.OrdinalIgnoreCase)))
+                return "robot_partial_say_what";
+            if (followUp is "nothing" or "nvm" or "n v m" ||
+                (followUp.Length == 0 &&
+                 string.Equals(clientIntent, "partialRecognition", StringComparison.OrdinalIgnoreCase) &&
+                 string.Equals(clientEntities.GetValueOrDefault("RecognizedPhrase"), "Nevermind", StringComparison.OrdinalIgnoreCase)))
+                return "robot_partial_nevermind";
+            if (IsIdleDoneReply(followUp) ||
+                (string.Equals(clientIntent, "userIsInState", StringComparison.OrdinalIgnoreCase) &&
+                 string.Equals(clientEntities.GetValueOrDefault("State"), "Done", StringComparison.OrdinalIgnoreCase)))
+                return "robot_idle_done";
+        }
 
         if (MatchesAny(
                 loweredTranscript,
@@ -620,23 +712,14 @@ public sealed partial class JiboInteractionService
 
         if (IsDanceQuestion(loweredTranscript)) return "dance_question";
 
+        if (IsDanceCommand(loweredTranscript) ||
+            (spokenRequest.Length == 0 && string.Equals(clientIntent, "requestDance", StringComparison.OrdinalIgnoreCase)))
+            return "dance";
+
         if (IsDanceAbilityQuestion(loweredTranscript)) return "robot_can_dance";
 
-        if (MatchesAny(
-                loweredTranscript,
-                "can you sing a christmas song",
-                "can you sing christmas song",
-                "will you sing a christmas song",
-                "will you sing christmas song",
-                "sing a christmas song",
-                "sing christmas song",
-                "can you sing a holiday song",
-                "can you sing holiday song",
-                "will you sing a holiday song",
-                "will you sing holiday song",
-                "sing a holiday song",
-                "sing holiday song"))
-            return "robot_sing_christmas_song";
+        var spokenPerformance = PegasusQuipRoutes.ResolveSpokenPerformance(quipPhrase);
+        if (spokenPerformance == "robot_sing_christmas_song") return spokenPerformance;
 
         if (string.Equals(clientIntent, "requestTellJiboContent", StringComparison.OrdinalIgnoreCase) &&
             clientEntities.TryGetValue("JiboContent", out var jiboContent))
@@ -645,23 +728,15 @@ public sealed partial class JiboInteractionService
             if (string.Equals(jiboContent, "Dream", StringComparison.OrdinalIgnoreCase)) return "robot_tell_dream";
         }
 
-        if (spokenRequest is "read a poem" or "tell me a poem" or "recite a poem" or
-            "can you tell me a poem" or "can you read a poem" or "can you recite a poem")
-            return "robot_tell_poem";
+        if (spokenPerformance is not null)
+            return spokenPerformance;
 
-        if (spokenRequest is "did you dream" or "did you have a dream" or "did you have dream" or
-            "tell me a dream" or "tell me about a dream" or "tell me about one of your dreams")
-            return "robot_tell_dream";
-
-        if (string.Equals(clientIntent, "requestRap", StringComparison.OrdinalIgnoreCase) ||
-            spokenRequest is "rap" or "rap for me" or "can you rap" or "be a rapper")
+        if (string.Equals(clientIntent, "requestRap", StringComparison.OrdinalIgnoreCase))
             return "robot_rap";
 
-        if (string.Equals(clientIntent, "requestSingSong", StringComparison.OrdinalIgnoreCase) ||
-            spokenRequest is "sing" or "sing a song" or "sing me a song" or "can you sing a song" or
-                "could you sing me a song" or "will you sing me a song" or
-                "sing for me" or "sing for us" or "sing something")
-            return "robot_sing";
+        if (string.Equals(clientIntent, "requestSingSong", StringComparison.OrdinalIgnoreCase))
+            return string.Equals(clientEntities.GetValueOrDefault("Song"), "SomeChristmasSong",
+                StringComparison.OrdinalIgnoreCase) ? "robot_sing_christmas_song" : "robot_sing";
 
         if (MatchesAny(
                 loweredTranscript,
@@ -705,18 +780,6 @@ public sealed partial class JiboInteractionService
                 "do you enjoy dreaming",
                 "do you enjoy dreams"))
             return "robot_likes_dreaming";
-
-        if (MatchesAny(
-                loweredTranscript,
-                "can you exercise",
-                "do you exercise"))
-            return "robot_can_exercise";
-
-        if (MatchesAny(
-                loweredTranscript,
-                "can you fly",
-                "are you able to fly"))
-            return "robot_can_fly";
 
         if (MatchesAny(
                 loweredTranscript,
@@ -764,19 +827,7 @@ public sealed partial class JiboInteractionService
                 "do you see"))
             return "robot_can_see";
 
-        if (MatchesAny(
-                loweredTranscript,
-                "can you wink",
-                "do you wink"))
-            return "robot_can_wink";
-
-        if (MatchesAny(
-                loweredTranscript,
-                "can you move",
-                "do you move"))
-            return "robot_can_move";
-
-        if (MatchesAny(
+        if (spokenRequest == "do you work" || MatchesAny(
                 loweredTranscript,
                 "can you work",
                 "are you working"))
@@ -809,12 +860,6 @@ public sealed partial class JiboInteractionService
 
         if (MatchesAny(
                 loweredTranscript,
-                "can you cook",
-                "do you cook"))
-            return "robot_can_cook";
-
-        if (MatchesAny(
-                loweredTranscript,
                 "can you make coffee",
                 "do you make coffee"))
             return "robot_can_make_coffee";
@@ -826,35 +871,26 @@ public sealed partial class JiboInteractionService
                 "what do you think about coffee"))
             return "robot_likes_coffee";
 
-        if (MatchesAny(
-                loweredTranscript,
-                "can you make breakfast",
-                "do you make breakfast"))
-            return "robot_can_make_breakfast";
-
-        if (MatchesAny(
-                loweredTranscript,
-                "can you jump",
-                "do you jump"))
-            return "robot_can_jump";
-
         if (IsBestFriendQuestion(loweredTranscript))
             return "robot_best_friends";
 
         if (IsFriendRelationQuestion(loweredTranscript))
             return "robot_is_friends_with_user";
 
-        if (IsFriendQuestion(loweredTranscript))
+        if (IsFriendQuestion(loweredTranscript) || HasParsedFriendReferent(clientIntent, clientEntities))
             return "robot_has_friends";
 
-        if (IsTwerkCommand(loweredTranscript)) return "twerk";
+        if (IsTwerkCommand(loweredTranscript) ||
+            (spokenRequest.Length == 0 && string.Equals(clientIntent, "requestTwerk", StringComparison.OrdinalIgnoreCase)))
+            return "twerk";
 
-        if (IsDanceCommand(loweredTranscript)) return "dance";
-
-        if (MatchesAny(
+        if (string.Equals(clientIntent, "requestShuffle", StringComparison.OrdinalIgnoreCase) ||
+            PegasusQuipRoutes.IsSpokenShuffleRequest(spokenRequest) ||
+            Regex.IsMatch(spokenRequest, @"\bsurprise\b") ||
+            MatchesAny(
                 loweredTranscript,
-                "surprise",
-                "surprise me",
+                "entertain me",
+                "share something fun",
                 "show me something fun",
                 "hear something fun",
                 "tell me something fun",
@@ -918,7 +954,9 @@ public sealed partial class JiboInteractionService
                 "what can't you do"))
             return "robot_what_are_you_forbidden_to_do";
 
-        if (MatchesAny(
+        if ((string.Equals(clientIntent, "whatIsJiboDescriptor", StringComparison.OrdinalIgnoreCase) &&
+             string.Equals(clientEntities.GetValueOrDefault("DescriptorCategory"), "Color", StringComparison.OrdinalIgnoreCase)) ||
+            MatchesAny(
                 loweredTranscript,
                 "what color are you",
                 "what colour are you"))
@@ -926,23 +964,9 @@ public sealed partial class JiboInteractionService
 
         if (MatchesAny(
                 loweredTranscript,
-                "what do you do when alone",
-                "what do you do when you're alone",
-                "what do you do by yourself"))
-            return "robot_what_you_do_when_alone";
-
-        if (MatchesAny(
-                loweredTranscript,
                 "what do you want to do",
                 "what would you like to do"))
             return "robot_what_wants_to_do";
-
-        if (MatchesAny(
-                loweredTranscript,
-                "what do you want",
-                "what is it you want",
-                "what do you really want"))
-            return "robot_desire";
 
         if (MatchesAny(
                 loweredTranscript,
@@ -963,15 +987,7 @@ public sealed partial class JiboInteractionService
                 "how high are you"))
             return "robot_how_tall_are_you";
 
-        if (MatchesAny(
-                loweredTranscript,
-                "how much do you cost",
-                "what do you cost",
-                "how much are you",
-                "how expensive are you",
-                "what is your price",
-                "what's your price",
-                "what s your price"))
+        if (PegasusQuipRoutes.ContainsLegacyPersonalityPhrase("robot_how_much_you_cost", loweredTranscript))
             return "robot_how_much_you_cost";
 
         if (MatchesAny(
@@ -1039,9 +1055,13 @@ public sealed partial class JiboInteractionService
                 loweredTranscript,
                 "how do you work",
                 "how does jibo work",
+                "how does jeebo work",
                 "what does jibo do",
                 "how are you built",
-                "how are you put together"))
+                "how are you put together") ||
+            (spokenRequest.Length == 0 &&
+             string.Equals(clientIntent, "howDoesThingWork", StringComparison.OrdinalIgnoreCase) &&
+             string.Equals(clientEntities.GetValueOrDefault("OtherPerson"), "Jibo", StringComparison.OrdinalIgnoreCase)))
             return "robot_how_do_you_work";
 
         if (MatchesAny(
@@ -1056,17 +1076,12 @@ public sealed partial class JiboInteractionService
                 "what do you drink",
                 "do you drink",
                 "what do you like to drink",
+                "are you able to drink",
+                "have you ever drunk water",
+                "what drinks do you like best",
                 "have you ever drank",
                 "have you ever drunk"))
             return "robot_what_do_you_drink";
-
-        if (MatchesAny(
-                loweredTranscript,
-                "where do you live",
-                "where s your home",
-                "where is your home",
-                "what is your home"))
-            return "robot_where_do_you_live";
 
         if (MatchesAny(
                 loweredTranscript,
@@ -1117,12 +1132,7 @@ public sealed partial class JiboInteractionService
                 "do you like the halloween holiday"))
             return "seasonal_likes_halloween";
 
-        if (MatchesAny(
-                loweredTranscript,
-                "do you like holiday music",
-                "do you like christmas music",
-                "do you like christmas songs",
-                "do you like holiday songs"))
+        if (SeasonalHolidayRouteBuilder.IsHolidayMusicQuestion(loweredTranscript, allowEmbedded: true))
             return "seasonal_likes_holiday_music";
 
         if (MatchesAny(
@@ -1139,11 +1149,16 @@ public sealed partial class JiboInteractionService
                 "are you excited for christmas"))
             return "seasonal_looks_forward_to_christmas";
 
-        if (MatchesAny(
+        if (string.Equals(clientIntent, "whatIsJiboThankfulFor", StringComparison.OrdinalIgnoreCase) ||
+            MatchesAny(
                 loweredTranscript,
                 "what are you thankful for",
-                "what are you thankful for this year",
-                "what is jibo thankful for"))
+                "what is jibo thankful for",
+                "what are you most thankful for",
+                "are you thankful for anything",
+                "is there something you're thankful for",
+                "is there something you re thankful for",
+                "is there something you are thankful for"))
             return "seasonal_thankful_for";
 
         if (MatchesAny(
@@ -1171,21 +1186,6 @@ public sealed partial class JiboInteractionService
                 "what is the best book",
                 "what book do you like best"))
             return "robot_what_is_your_best_book";
-
-        if (MatchesAny(
-                loweredTranscript,
-                "what is your best exercise",
-                "what's your best exercise",
-                "what is the best exercise",
-                "what exercise do you like best"))
-            return "robot_what_is_your_best_exercise";
-
-        if (MatchesAny(
-                loweredTranscript,
-                "what is your dream vacation",
-                "what's your dream vacation",
-                "what would your dream vacation be"))
-            return "robot_what_is_your_dream_vacation";
 
         if (MatchesAny(
                 loweredTranscript,
@@ -1226,14 +1226,19 @@ public sealed partial class JiboInteractionService
                 "do you have a religion"))
             return "robot_what_is_your_religion";
 
-        if (MatchesAny(
+        if ((string.Equals(clientIntent, "whatIsJiboDescriptor", StringComparison.OrdinalIgnoreCase) &&
+             string.Equals(clientEntities.GetValueOrDefault("DescriptorCategory"), "ZodiacSign", StringComparison.OrdinalIgnoreCase)) ||
+            MatchesAny(
                 loweredTranscript,
                 "what is your sign",
                 "what's your sign",
-                "what sign are you"))
+                "what sign are you",
+                "what is your zodiac sign",
+                "what's your zodiac sign"))
             return "robot_what_is_your_sign";
 
-        if (MatchesAny(
+        if (string.Equals(clientIntent, "howManyPeopleHasJiboMet", StringComparison.OrdinalIgnoreCase) ||
+            MatchesAny(
                 loweredTranscript,
                 "how many people do you know",
                 "how many people are in your loop",
@@ -1241,7 +1246,20 @@ public sealed partial class JiboInteractionService
                 "how many people do you know in your loop"))
             return "robot_how_many_people_do_you_know";
 
-        if (MatchesAny(
+        if ((string.Equals(clientIntent, "whoIsJiboRelation", StringComparison.OrdinalIgnoreCase) &&
+             string.Equals(clientEntities.GetValueOrDefault("Relation"), "Owner", StringComparison.OrdinalIgnoreCase)) ||
+            MatchesAny(loweredTranscript, "who is our loop owner", "who is the owner for your loop",
+                "who is your owner", "who's your owner", "who owns you"))
+            return "robot_who_is_loop_owner";
+
+        if (string.Equals(clientIntent, "requestListRelations", StringComparison.OrdinalIgnoreCase) ||
+            PegasusQuipRoutes.IsSpokenLoopRosterRequest(quipPhrase))
+            return "robot_lists_loop_members";
+
+        if ((string.Equals(clientIntent, "describeThing", StringComparison.OrdinalIgnoreCase) &&
+             clientEntities.TryGetValue("JiboFeature", out var describedFeature) &&
+             string.Equals(describedFeature, "Loop", StringComparison.OrdinalIgnoreCase)) ||
+            MatchesAny(
                 loweredTranscript,
                 "what is the loop",
                 "what's the loop",
@@ -1269,38 +1287,11 @@ public sealed partial class JiboInteractionService
                 "what thing do you like best"))
             return "robot_favorite_thing";
 
-        if (MatchesAny(
-                loweredTranscript,
-                "what is your favorite book",
-                "what's your favorite book",
-                "what s your favorite book",
-                "what is your favourite book",
-                "what's your favourite book",
-                "what s your favourite book",
-                "do you have a favorite book",
-                "do you have a favourite book",
-                "what book do you like",
-                "what book do you like best",
-                "do you like books",
-                "do you like reading books",
-                "do you like instruction manuals"))
-            return "robot_favorite_book";
+        if (PegasusQuipRoutes.ResolveSpokenBookWordOrTelevisionFavorite(quipPhrase) is { } favoriteMedia)
+            return favoriteMedia;
 
-        if (MatchesAny(
-                loweredTranscript,
-                "what is your favorite candy",
-                "what's your favorite candy",
-                "what s your favorite candy",
-                "what is your favourite candy",
-                "what's your favourite candy",
-                "what s your favourite candy",
-                "do you have a favorite candy",
-                "do you have a favourite candy",
-                "what candy do you like",
-                "what kind of candy do you like",
-                "do you like lollipops",
-                "do you like lollipop"))
-            return "robot_favorite_candy";
+        if (PegasusQuipRoutes.ResolveSpokenCandyOrVegetableFavorite(quipPhrase) is { } candyOrVegetable)
+            return candyOrVegetable;
 
         if (MatchesAny(
                 loweredTranscript,
@@ -1318,19 +1309,10 @@ public sealed partial class JiboInteractionService
                 "do you like sunflower"))
             return "robot_favorite_flower";
 
-        if (MatchesAny(
-                loweredTranscript,
-                "what is your favorite tv show",
-                "what's your favorite tv show",
-                "what s your favorite tv show",
-                "what is your favourite tv show",
-                "what's your favourite tv show",
-                "what s your favourite tv show",
-                "do you have a favorite tv show",
-                "do you have a favourite tv show",
-                "what tv show do you like",
-                "do you like tv",
-                "do you like tv shows"))
+        if (spokenRequest.Length == 0 &&
+             (string.Equals(clientIntent, "doesJiboHaveFavorite", StringComparison.OrdinalIgnoreCase) ||
+              string.Equals(clientIntent, "didJiboHaveFavorite", StringComparison.OrdinalIgnoreCase)) &&
+            string.Equals(clientEntities.GetValueOrDefault("FavoriteCategory"), "TVShow", StringComparison.OrdinalIgnoreCase))
             return "robot_favorite_tv_show";
 
         if (MatchesAny(
@@ -1350,7 +1332,8 @@ public sealed partial class JiboInteractionService
                 "do you like singing in the rain"))
             return "robot_favorite_scary_movie";
 
-        if (MatchesAny(
+        if (PegasusQuipRoutes.ReadNamedFavoriteMovieQuestion(quipPhrase) is not null ||
+            MatchesAny(
                 loweredTranscript,
                 "what is your favorite movie",
                 "what's your favorite movie",
@@ -1361,41 +1344,11 @@ public sealed partial class JiboInteractionService
                 "do you have a favorite movie",
                 "do you have a favourite movie",
                 "what movie do you like",
-                "what movie do you like best",
-                "do you like back to the future",
-                "do you like toy story",
-                "do you like star wars",
-                "do you like big hero 6",
-                "do you like guardians of the galaxy",
-                "do you like the lego movie",
-                "do you like wall e",
-                "do you like spaceballs"))
+                "what movie do you like best"))
             return "robot_favorite_movie";
 
-        if (MatchesAny(
-                loweredTranscript,
-                "what is your favorite shape",
-                "what's your favorite shape",
-                "what s your favorite shape",
-                "what is your favourite shape",
-                "what's your favourite shape",
-                "what s your favourite shape",
-                "do you have a favorite shape",
-                "do you have a favourite shape",
-                "what shape do you like",
-                "what kind of shape do you like",
-                "do you like shapes",
-                "do you like circles",
-                "do you enjoy circles",
-                "are you into circles",
-                "are you a fan of circles",
-                "do you like circle",
-                "do you like spheres",
-                "do you enjoy spheres",
-                "are you into spheres",
-                "are you a fan of spheres",
-                "do you like sphere"))
-            return "robot_favorite_shape";
+        if (PegasusQuipRoutes.ResolveSpokenColorShapeOrFruitFavorite(quipPhrase) is { } favoriteThing)
+            return favoriteThing;
 
         if (MatchesAny(
                 loweredTranscript,
@@ -1423,32 +1376,6 @@ public sealed partial class JiboInteractionService
 
         if (MatchesAny(
                 loweredTranscript,
-                "what is your favorite word",
-                "what's your favorite word",
-                "what s your favorite word",
-                "what is your favourite word",
-                "what's your favourite word",
-                "what s your favourite word",
-                "do you have a favorite word",
-                "do you have a favourite word",
-                "what word do you like",
-                "what word do you like best",
-                "do you like words",
-                "do you like turtle",
-                "do you like turtles",
-                "do you enjoy turtles",
-                "are you into turtles",
-                "are you a fan of turtles",
-                "do you like pumpernickel",
-                "do you enjoy pumpernickel",
-                "are you into pumpernickel",
-                "are you a fan of pumpernickel",
-                "do you like snorkel",
-                "do you like palindromes"))
-            return "robot_favorite_word";
-
-        if (MatchesAny(
-                loweredTranscript,
                 "what is your least favorite vegetable",
                 "what's your least favorite vegetable",
                 "what s your least favorite vegetable",
@@ -1461,25 +1388,6 @@ public sealed partial class JiboInteractionService
                 "do you hate onions",
                 "do you like onions"))
             return "robot_least_favorite_vegetable";
-
-        if (MatchesAny(
-                loweredTranscript,
-                "what is your favorite vegetable",
-                "what's your favorite vegetable",
-                "what s your favorite vegetable",
-                "what is your favourite vegetable",
-                "what's your favourite vegetable",
-                "what s your favourite vegetable",
-                "do you have a favorite vegetable",
-                "do you have a favourite vegetable",
-                "what vegetable do you like",
-                "what kind of vegetable do you like",
-                "do you like artichokes",
-                "do you enjoy artichokes",
-                "are you into artichokes",
-                "are you a fan of artichokes",
-                "do you like artichoke"))
-            return "robot_favorite_vegetable";
 
         if (MatchesAny(
                 loweredTranscript,
@@ -1521,8 +1429,6 @@ public sealed partial class JiboInteractionService
                 "what place do you like",
                 "where is your favorite place",
                 "where is your favourite place",
-                "do you like it here",
-                "do you enjoy it here",
                 "are you into being here",
                 "are you a fan of being here",
                 "do you like right here"))
@@ -1702,7 +1608,6 @@ public sealed partial class JiboInteractionService
                 "do you like r2d2",
                 "do you like r 2 d 2",
                 "do you like artoo",
-                "do you know r2d2",
                 "what do you think about r2d2",
                 "are you a fan of r2d2"))
             return "robot_likes_r2d2";
@@ -1754,14 +1659,6 @@ public sealed partial class JiboInteractionService
 
         if (MatchesAny(
                 loweredTranscript,
-                "do you like greens",
-                "do you like eating greens",
-                "do you like collard greens",
-                "what do you think about greens"))
-            return "robot_likes_greens";
-
-        if (MatchesAny(
-                loweredTranscript,
                 "can you laugh",
                 "do you laugh",
                 "are you able to laugh"))
@@ -1773,7 +1670,7 @@ public sealed partial class JiboInteractionService
                 "what are you made out of",
                 "what are you built from",
                 "what are you built out of",
-                "what are you constructed from"))
+                "what are you constructed from") || quipPhrase == "give me a technical fact about you")
             return "robot_what_are_you_made_of";
 
         if (MatchesAny(
@@ -1784,8 +1681,10 @@ public sealed partial class JiboInteractionService
                 "who developed you"))
             return "robot_origin_created";
 
+        if (PegasusQuipRoutes.ResolveStoryOrMovieRequest(quipPhrase) is { } storyOrMovie)
+            return storyOrMovie;
+
         if (string.Equals(clientIntent, "requestStory", StringComparison.OrdinalIgnoreCase) ||
-            spokenRequest is "do you know any stories" or "do you know a story" ||
             MatchesAny(
                 loweredTranscript,
                 "tell me a story",
@@ -1819,28 +1718,8 @@ public sealed partial class JiboInteractionService
                 loweredTranscript,
                 "what are you up to",
                 "what are you doing",
-                "what have you been up to",
                 "what are you into"))
             return "robot_what_do_you_like_to_do";
-
-        if (MatchesAny(
-                loweredTranscript,
-                "what are you thinking",
-                "what are you thinking about",
-                "what s on your mind"))
-            return "robot_what_are_you_thinking";
-
-        if (MatchesAny(
-                loweredTranscript,
-                "what have you been doing",
-                "what were you doing"))
-            return "robot_what_have_you_been_doing";
-
-        if (MatchesAny(
-                loweredTranscript,
-                "what did you do",
-                "what have you done"))
-            return "robot_what_did_you_do";
 
         if (MatchesAny(
                 loweredTranscript,
@@ -1876,11 +1755,8 @@ public sealed partial class JiboInteractionService
                 "what kind of flavour are you"))
             return "robot_flavor";
 
-        if (MatchesAny(
-                loweredTranscript,
-                "what are you",
-                "what is jibo",
-                "who are you"))
+        if (Regex.IsMatch(spokenRequest, @"\b(?:what are you|what is jibo|who are you)\b") &&
+            PegasusEmotionReplies.ResolvePhrase(spokenRequest) != PegasusEmotionReplies.HowJiboFeelsMim)
             return "robot_identity";
 
         if (MatchesAny(
@@ -1896,7 +1772,12 @@ public sealed partial class JiboInteractionService
                 "where were you made"))
             return "robot_origin_from";
 
-        if (MatchesAny(
+        if (string.Equals(clientIntent, "requestCurrentLocation", StringComparison.OrdinalIgnoreCase) ||
+            (loweredTranscript.Length == 0 &&
+             string.Equals(clientIntent, "whereIsThing", StringComparison.OrdinalIgnoreCase) &&
+             string.Equals(clientEntities.GetValueOrDefault("Person"), "User", StringComparison.OrdinalIgnoreCase)) ||
+            PegasusQuipRoutes.IsSpokenCityQuestion(quipPhrase) ||
+            MatchesAny(
                 loweredTranscript,
                 "where am i",
                 "where are we",
@@ -1908,10 +1789,10 @@ public sealed partial class JiboInteractionService
                 "current location"))
             return "current_location";
 
-        if (MatchesAny(
-                loweredTranscript,
-                "what's your name",
-                "what is your name"))
+        if ((loweredTranscript.Length == 0 &&
+             string.Equals(clientIntent, "whatIsJiboDescriptor", StringComparison.OrdinalIgnoreCase) &&
+             string.Equals(clientEntities.GetValueOrDefault("DescriptorCategory"), "Name", StringComparison.OrdinalIgnoreCase)) ||
+            MatchesAny(loweredTranscript, "what's your name", "what is your name", "what are you called"))
             return "robot_name";
 
         if (MatchesAny(
@@ -1921,7 +1802,6 @@ public sealed partial class JiboInteractionService
                 "meet some",
                 "meet",
                 "introductions",
-                "introduce yourself",
                 "introduce me"))
             return "introductions";
 
@@ -1971,36 +1851,9 @@ public sealed partial class JiboInteractionService
                 "what is having no legs like"))
             return "robot_what_it_is_like_having_no_legs";
 
-        if (SeasonalHolidayRouteBuilder.TryResolveSemanticIntent(loweredTranscript, out var seasonalHolidayIntent))
+        if (SeasonalHolidayRouteBuilder.TryResolveSemanticIntent(
+                loweredTranscript, clientIntent, clientEntities, out var seasonalHolidayIntent))
             return seasonalHolidayIntent!;
-
-        if (MatchesAny(
-                loweredTranscript,
-                "what is your favorite color",
-                "what's your favorite color",
-                "what s your favorite color",
-                "what is your favourite color",
-                "what's your favourite color",
-                "what s your favourite color",
-                "what is your favorite colour",
-                "what's your favorite colour",
-                "what s your favorite colour",
-                "what is your favourite colour",
-                "what's your favourite colour",
-                "what s your favourite colour",
-                "do you have a favorite color",
-                "do you have a favourite color",
-                "do you have a favorite colour",
-                "do you have a favourite colour",
-                "what color do you like",
-                "what colour do you like") ||
-            NormalizeCommandPhrase(loweredTranscript) is
-                "do you like blue" or
-                "do you like the color blue" or
-                "do you like the colour blue" or
-                "do you like blue color" or
-                "do you like blue colour")
-            return "robot_favorite_color";
 
         if (MatchesAny(
                 loweredTranscript,
@@ -2163,26 +2016,8 @@ public sealed partial class JiboInteractionService
                 "what food do you dislike"))
             return "robot_least_favorite_food";
 
-        if (MatchesAny(
-                loweredTranscript,
-                "what is your favorite food",
-                "what's your favorite food",
-                "what s your favorite food",
-                "what is your favourite food",
-                "what's your favourite food",
-                "what s your favourite food",
-                "what food do you like",
-                "what kind of food do you like",
-                "do you like macaroni",
-                "do you enjoy macaroni",
-                "are you into macaroni",
-                "are you a fan of macaroni",
-                "do you like mac and cheese",
-                "do you like macaroni and cheese",
-                "do you enjoy macaroni and cheese",
-                "are you into macaroni and cheese",
-                "are you a fan of macaroni and cheese"))
-            return "robot_favorite_food";
+        if (PegasusQuipRoutes.ResolveSpokenEverydayFavoriteQuestion(quipPhrase) is { } favorite)
+            return favorite;
 
         if (MatchesAny(
                 loweredTranscript,
@@ -2310,54 +2145,21 @@ public sealed partial class JiboInteractionService
                 "do you hate any president"))
             return "robot_least_favorite_president";
 
-        if (MatchesAny(
-                loweredTranscript,
-                "what is your favorite kind of music",
-                "what's your favorite kind of music",
-                "what s your favorite kind of music",
-                "what is your favourite kind of music",
-                "what's your favourite kind of music",
-                "what is your favorite music genre",
-                "what's your favorite music genre",
-                "what is your favourite music genre",
-                "what kind of music is your favorite",
-                "what kind of music is your favourite",
-                "what music genre do you like",
-                "do you like music",
-                "do you enjoy music",
-                "are you into music"))
-            return "robot_favorite_music_genre";
+        if (PegasusQuipRoutes.ResolveSpokenMusicFavoriteQuestion(quipPhrase) is { } musicFavorite)
+            return musicFavorite;
 
 
-        if (MatchesAny(
-                loweredTranscript,
-                "what is your favorite reindeer",
-                "what's your favorite reindeer",
-                "what s your favorite reindeer",
-                "what is your favourite reindeer",
-                "who is your favorite reindeer",
-                "who is your favourite reindeer",
-                "what reindeer do you like",
-                "do you have a favorite reindeer",
-                "do you have a favourite reindeer"))
+        if (PegasusQuipRoutes.ContainsLegacyPersonalityPhrase("robot_favorite_reindeer", loweredTranscript))
             return "robot_favorite_reindeer";
 
-        if (MatchesAny(
-                loweredTranscript,
-                "what is your favorite christmas movie",
-                "what's your favorite christmas movie",
-                "what s your favorite christmas movie",
-                "what is your favourite christmas movie",
-                "what christmas movie do you like",
-                "what holiday movie do you like",
-                "do you have a favorite christmas movie",
-                "do you have a favourite christmas movie"))
+        if (PegasusQuipRoutes.IsFavoriteChristmasMovieQuestion(loweredTranscript, allowEmbedded: true))
             return "robot_favorite_christmas_movie";
 
         if (MatchesAny(
                 loweredTranscript,
                 "what is your favorite halloween candy",
                 "what's your favorite halloween candy",
+                "what’s your favorite halloween candy",
                 "what s your favorite halloween candy",
                 "what is your favourite halloween candy",
                 "what halloween candy do you like",
@@ -2451,19 +2253,7 @@ public sealed partial class JiboInteractionService
                 "do you have a favourite country musician"))
             return "robot_favorite_country_musician";
 
-        if (MatchesAny(
-                loweredTranscript,
-                "what is your favorite holiday song",
-                "what's your favorite holiday song",
-                "what s your favorite holiday song",
-                "what is your favourite holiday song",
-                "what is your favorite christmas song",
-                "what's your favorite christmas song",
-                "what s your favorite christmas song",
-                "what christmas song do you like",
-                "what holiday song do you like",
-                "do you have a favorite holiday song",
-                "do you have a favourite holiday song"))
+        if (PegasusQuipRoutes.IsFavoriteHolidaySongQuestion(loweredTranscript, allowEmbedded: true))
             return "robot_favorite_holiday_song";
 
         if (MatchesAny(
@@ -2522,120 +2312,13 @@ public sealed partial class JiboInteractionService
                 "do you like daydreaming"))
             return "robot_favorite_pastime";
 
-        if (MatchesAny(
-                loweredTranscript,
-                "what is your favorite band",
-                "what's your favorite band",
-                "what s your favorite band",
-                "what is your favourite band",
-                "what band do you like",
-                "do you have a favorite band",
-                "do you have a favourite band"))
-            return "robot_favorite_various_styles_band";
-
-        if (MatchesAny(
-                loweredTranscript,
-                "what is your favorite song",
-                "what's your favorite song",
-                "what s your favorite song",
-                "what is your favourite song",
-                "what's your favourite song",
-                "what s your favourite song",
-                "what song do you like",
-                "what song do you like best",
-                "do you have a favorite song",
-                "do you have a favourite song",
-                "do you like dancing songs",
-                "do you like songs you can dance to"))
-            return "robot_favorite_song";
-
-        if (MatchesAny(
-                loweredTranscript,
-                "what is your favorite drink",
-                "what's your favorite drink",
-                "what s your favorite drink",
-                "what is your favourite drink",
-                "what's your favourite drink",
-                "what s your favourite drink",
-                "what drink do you like",
-                "what kind of drink do you like",
-                "do you like hot cocoa",
-                "do you enjoy hot cocoa",
-                "are you into hot cocoa",
-                "are you a fan of hot cocoa",
-                "do you like iced tea",
-                "do you enjoy iced tea",
-                "are you into iced tea",
-                "are you a fan of iced tea"))
-            return "robot_favorite_drink";
-
-        if (MatchesAny(
-                loweredTranscript,
-                "what is your favorite sport",
-                "what's your favorite sport",
-                "what s your favorite sport",
-                "what is your favourite sport",
-                "what's your favourite sport",
-                "what s your favourite sport",
-                "what sport do you like",
-                "what sport do you like best",
-                "do you like golf",
-                "do you enjoy golf",
-                "are you into golf",
-                "do you like putt putt",
-                "do you enjoy putt putt",
-                "are you into putt putt",
-                "do you like mini golf",
-                "do you enjoy mini golf",
-                "are you into mini golf",
-                "do you like miniature golf",
-                "do you enjoy miniature golf",
-                "are you into miniature golf",
-                "do you like the masters"))
+        if (PegasusQuipRoutes.IsSpokenFavoriteSportQuestion(quipPhrase))
             return "robot_favorite_sport";
 
-        if (MatchesAny(
-                loweredTranscript,
-                "what is your favorite hockey team",
-                "what's your favorite hockey team",
-                "what s your favorite hockey team",
-                "what is your favourite hockey team",
-                "what's your favourite hockey team",
-                "what hockey team do you like",
-                "do you have a favorite hockey team",
-                "do you have a favourite hockey team",
-                "do you like hockey",
-                "do you like hockey teams"))
-            return "robot_favorite_hockey_team";
-
-        if (MatchesAny(
-                loweredTranscript,
-                "what is your favorite basketball team",
-                "what's your favorite basketball team",
-                "what s your favorite basketball team",
-                "what is your favourite basketball team",
-                "what's your favourite basketball team",
-                "what basketball team do you like",
-                "do you have a favorite basketball team",
-                "do you have a favourite basketball team",
-                "do you like basketball",
-                "do you like basketball teams"))
+        if (PegasusQuipRoutes.IsSpokenFavoriteBasketballTeamQuestion(quipPhrase))
             return "robot_favorite_basketball_team";
 
-        if (MatchesAny(
-                loweredTranscript,
-                "what is your favorite pizza topping",
-                "what's your favorite pizza topping",
-                "what s your favorite pizza topping",
-                "what is your favourite pizza topping",
-                "what's your favourite pizza topping",
-                "what pizza topping do you like",
-                "what kind of pizza topping do you like",
-                "do you like olives",
-                "do you like sliced olives",
-                "do you like olives on pizza",
-                "do you have a favorite pizza topping",
-                "do you have a favourite pizza topping"))
+        if (PegasusQuipRoutes.ContainsLegacyPersonalityPhrase("robot_favorite_pizza_topping", loweredTranscript))
             return "robot_favorite_pizza_topping";
 
         if (MatchesAny(
@@ -2653,32 +2336,6 @@ public sealed partial class JiboInteractionService
                 "do you like onions on pizza"))
             return "robot_least_favorite_pizza_topping";
 
-
-        if (MatchesAny(
-                loweredTranscript,
-                "what is your favorite baseball team",
-                "what's your favorite baseball team",
-                "what s your favorite baseball team",
-                "what is your favourite baseball team",
-                "what baseball team do you like",
-                "do you have a favorite baseball team",
-                "do you have a favourite baseball team",
-                "do you like baseball",
-                "do you like baseball teams"))
-            return "robot_favorite_baseball_team";
-
-        if (MatchesAny(
-                loweredTranscript,
-                "what is your favorite football team",
-                "what's your favorite football team",
-                "what s your favorite football team",
-                "what is your favourite football team",
-                "what football team do you like",
-                "do you have a favorite football team",
-                "do you have a favourite football team",
-                "do you like football",
-                "do you like football teams"))
-            return "robot_favorite_football_team";
 
         if (MatchesAny(
                 loweredTranscript,
@@ -2792,25 +2449,6 @@ public sealed partial class JiboInteractionService
                 "do you like games",
                 "do you like pong"))
             return "robot_favorite_video_game";
-
-        if (MatchesAny(
-                loweredTranscript,
-                "what is your favorite fruit",
-                "what's your favorite fruit",
-                "what s your favorite fruit",
-                "what is your favourite fruit",
-                "what's your favourite fruit",
-                "what s your favourite fruit",
-                "what fruit do you like",
-                "what kind of fruit do you like",
-                "do you like blueberries",
-                "do you like blueberry",
-                "do you enjoy blueberries",
-                "are you into blueberries",
-                "are you a fan of blueberries",
-                "do you have a favorite fruit",
-                "do you have a favourite fruit"))
-            return "robot_favorite_fruit";
 
         if (MatchesAny(
                 loweredTranscript,
@@ -2960,43 +2598,12 @@ public sealed partial class JiboInteractionService
                 "do you like zero",
                 "do you like the number zero",
                 "do you like one",
-                "do you like the number one",
-                "do you like pi",
-                "do you like the number pi"))
+                "do you like the number one") ||
+            Regex.IsMatch(spokenRequest, @"\bdo you like (?:the number )?pi\b"))
             return "robot_favorite_number";
 
-        if (MatchesAny(
-                loweredTranscript,
-                "what is your favorite pet",
-                "what's your favorite pet",
-                "what s your favorite pet",
-                "what is your favourite pet",
-                "what's your favourite pet",
-                "what s your favourite pet",
-                "what pet do you like",
-                "what kind of pet do you like",
-                "do you like pets",
-                "do you like groundhogs",
-                "do you enjoy groundhogs",
-                "are you into groundhogs",
-                "are you a fan of groundhogs",
-                "do you have a favorite pet",
-                "do you have a favourite pet"))
-            return "robot_favorite_pet";
-
-        if (MatchesAny(
-                loweredTranscript,
-                "what is your favorite mammal",
-                "what's your favorite mammal",
-                "what s your favorite mammal",
-                "what is your favourite mammal",
-                "what's your favourite mammal",
-                "what s your favourite mammal",
-                "what mammal do you like",
-                "what mammal do you like best",
-                "do you have a favorite mammal",
-                "do you have a favourite mammal"))
-            return "robot_favorite_mammal";
+        if (PegasusQuipRoutes.ResolveSpokenAnimalFavoriteQuestion(quipPhrase) is { } animalFavorite)
+            return animalFavorite;
 
         if (MatchesAny(
                 loweredTranscript,
@@ -3014,7 +2621,7 @@ public sealed partial class JiboInteractionService
                 loweredTranscript,
                 "do you like penguins",
                 "do you enjoy penguins",
-                "are you into penguins"))
+                "are you into penguins") || quipPhrase is "don't you love penguins" or "don t you love penguins")
             return "robot_likes_penguins";
 
         if (MatchesAny(
@@ -3040,24 +2647,10 @@ public sealed partial class JiboInteractionService
 
         if (MatchesAny(
                 loweredTranscript,
-                "do you like birds",
-                "do you enjoy birds",
-                "are you into birds"))
-            return "robot_favorite_bird";
-
-        if (MatchesAny(
-                loweredTranscript,
                 "do you like animals",
                 "do you enjoy animals",
                 "are you into animals"))
             return "robot_likes_animals";
-
-        if (MatchesAny(
-                loweredTranscript,
-                "what is your favorite bird",
-                "what's your favorite bird",
-                "what s your favorite bird"))
-            return "robot_favorite_bird";
 
         if (MatchesAny(
                 loweredTranscript,
@@ -3070,21 +2663,6 @@ public sealed partial class JiboInteractionService
                 "what bird do you like least",
                 "what bird do you dislike"))
             return "robot_least_favorite_bird";
-
-        if (MatchesAny(
-                loweredTranscript,
-                "what is your favorite animal",
-                "what's your favorite animal",
-                "what s your favorite animal",
-                "what is your favourite animal",
-                "what's your favourite animal",
-                "what s your favourite animal",
-                "what animal do you like",
-                "what kind of animal do you like",
-                "what do you think about penguins",
-                "what do you think about animals",
-                "what do you think about birds"))
-            return "robot_favorite_animal";
 
         if (MatchesAny(
                 loweredTranscript,
@@ -3180,16 +2758,7 @@ public sealed partial class JiboInteractionService
              loweredTranscript.Contains("pizza", StringComparison.Ordinal)))
             return "order_pizza";
 
-        if (MatchesAny(
-                loweredTranscript,
-                "can you cook us a pizza",
-                "flip a pizza",
-                "make a pizza",
-                "make pizza",
-                "show pizza",
-                "can you make pizza",
-                "let's make pizza",
-                "lets make pizza") ||
+        if (PegasusQuipRoutes.IsSpokenPizzaMakingRequest(loweredTranscript, allowEmbedded: true) ||
             (loweredTranscript.Contains("pizza", StringComparison.Ordinal) &&
              (loweredTranscript.Contains("make", StringComparison.Ordinal) ||
               loweredTranscript.Contains("cook", StringComparison.Ordinal) ||
@@ -3275,19 +2844,11 @@ public sealed partial class JiboInteractionService
 
         if (MatchesAny(loweredTranscript, "news", "headlines", "news update", "tell me the news")) return "news";
 
-        if (IsWelcomeBackGreeting(loweredTranscript) ||
-            MatchesAny(
-                loweredTranscript,
-                "i'm home",
-                "im home",
-                "i am home",
-                "i'm back",
-                "im back",
-                "i am back",
-                "i'm here",
-                "im here",
-                "i am here"))
+        if (string.Equals(clientIntent, "userWelcomesJibo", StringComparison.OrdinalIgnoreCase) ||
+            MatchesAny(loweredTranscript, "welcome back"))
             return "welcome_back";
+
+        if (PegasusQuipRoutes.ResolveSpokenPartOfDayGreeting(spokenRequest) is { } greeting) return greeting;
 
         if (IsGoodMorningGreeting(loweredTranscript)) return "good_morning";
 
@@ -3297,16 +2858,18 @@ public sealed partial class JiboInteractionService
 
         if (IsGoodNightGreeting(loweredTranscript)) return "good_night";
 
+        if (PegasusQuipRoutes.ResolveSpokenCasualGreeting(spokenRequest) is { } casualGreeting) return casualGreeting;
+
         if (MatchesAny(
                 loweredTranscript,
                 "what's up",
                 "what s up",
                 "what up",
-                "whats up",
-                "sup"))
+                "whats up") ||
+            Regex.IsMatch(spokenRequest, @"\bsup\b"))
             return "whats_up";
 
-        if (MatchesAny(
+        if (PegasusQuipRoutes.IsSpokenFarewell(spokenRequest) || MatchesAny(
                 loweredTranscript,
                 "goodbye",
                 "good bye",
@@ -3316,7 +2879,7 @@ public sealed partial class JiboInteractionService
                 "bye"))
             return "goodbye";
 
-        if (MatchesAny(
+        if (PegasusQuipRoutes.IsSpokenMoodSmallTalk(spokenRequest) || MatchesAny(
                 loweredTranscript,
                 "how are you",
                 "how are you doing",
@@ -3349,7 +2912,6 @@ public sealed partial class JiboInteractionService
                 loweredTranscript,
                 "what are you up to",
                 "what are you doing",
-                "what have you been up to",
                 "what are you into"))
             return "robot_what_do_you_like_to_do";
 
@@ -3363,10 +2925,16 @@ public sealed partial class JiboInteractionService
             return pegasusGapIntent!;
 
         var firstWord = TranscriptTextNormalizer.NormalizeLooseText(loweredTranscript).Split(' ', 2)[0];
-        return (firstWord is "hello" or "hi" or "hey") &&
-               !TranscriptHeuristics.IsLikelyQuestion(spokenRequest)
-            ? "hello"
-            : "chat";
+        if ((firstWord is "hello" or "hi" or "hey") &&
+            !TranscriptHeuristics.IsLikelyQuestion(spokenRequest))
+            return "hello";
+
+        if (!isYesNoTurn && !isTimerValueTurn && !isAlarmValueTurn && !isSkillOwnedListen &&
+            !wordOfDayPuzzleTurn && clientEntities.Count == 0 &&
+            PegasusQuipRoutes.TryRecoverFromDisfluentSpeech(spokenRequest, sourceTranscript) is { } recoveredQuip)
+            return recoveredQuip;
+
+        return "chat";
     }
 
     private static bool TryResolvePegasusPersonalityGap(
@@ -3409,20 +2977,8 @@ public sealed partial class JiboInteractionService
 
         if (MatchesAny(
                 loweredTranscript,
-                "are you a boy or a girl",
-                "are you a boy or girl",
-                "what is your gender"))
-        {
-            semanticIntent = "robot_is_boy_or_girl";
-            return true;
-        }
-
-        if (MatchesAny(
-                loweredTranscript,
                 "are you growing a mustache",
-                "are you growing a moustache",
-                "do you have a mustache",
-                "do you have a moustache"))
+                "are you growing a moustache"))
         {
             semanticIntent = "robot_is_growing_mustache";
             return true;
@@ -3640,6 +3196,7 @@ public sealed partial class JiboInteractionService
 
         if (MatchesAny(
                 loweredTranscript,
+                "can you help me",
                 "how can i get help",
                 "how do i get help",
                 "where can i get help"))
@@ -3693,12 +3250,6 @@ public sealed partial class JiboInteractionService
                 "have you been in love"))
         {
             semanticIntent = "robot_have_you_been_in_love";
-            return true;
-        }
-
-        if (MatchesAny(loweredTranscript, "is climate change real", "do you believe in climate change"))
-        {
-            semanticIntent = "robot_is_climate_change_real";
             return true;
         }
 
@@ -3759,44 +3310,25 @@ public sealed partial class JiboInteractionService
             return true;
         }
 
-        if (MatchesAny(
-                loweredTranscript,
-                "your eye is nice",
-                "i like your eye",
-                "you have a nice eye"))
+        if (PegasusQuipRoutes.ContainsLegacyPersonalityPhrase("robot_your_eye_is_nice", loweredTranscript))
         {
             semanticIntent = "robot_your_eye_is_nice";
             return true;
         }
 
-        if (MatchesAny(loweredTranscript, "sneeze", "please sneeze", "jibo sneeze", "hey jibo sneeze"))
+        if (MatchesAny(loweredTranscript, "sneeze", "please sneeze", "jibo sneeze", "hey jibo sneeze", "do you sneeze", "can you sneeze"))
         {
             semanticIntent = "request_sneeze";
             return true;
         }
 
-        if (MatchesAny(
-                loweredTranscript,
-                "what is your iq",
-                "what's your iq",
-                "what s your iq",
-                "what is your i q",
-                "what is your intelligence quotient",
-                "how smart are you"))
+        if (PegasusQuipRoutes.ContainsLegacyPersonalityPhrase("robot_what_is_your_iq", loweredTranscript))
         {
             semanticIntent = "robot_what_is_your_iq";
             return true;
         }
 
-        if (MatchesAny(
-                loweredTranscript,
-                "what is be a maker",
-                "what's be a maker",
-                "what is the be a maker skill",
-                "what is the be a maker app",
-                "what does be a maker do",
-                "what is be a maker used for",
-                "explain be a maker"))
+        if (PegasusQuipRoutes.ContainsLegacyPersonalityPhrase("robot_what_is_be_a_maker", loweredTranscript))
         {
             semanticIntent = "robot_what_is_be_a_maker";
             return true;
@@ -3838,12 +3370,7 @@ public sealed partial class JiboInteractionService
             return true;
         }
 
-        if (MatchesAny(
-                loweredTranscript,
-                "what did you have for dinner yesterday",
-                "what did you eat for dinner yesterday",
-                "what did you eat last night",
-                "what did you have for dinner last night"))
+        if (PegasusQuipRoutes.ContainsLegacyPersonalityPhrase("robot_what_you_had_dinner_yesterday", loweredTranscript))
         {
             semanticIntent = "robot_what_you_had_dinner_yesterday";
             return true;
@@ -3862,11 +3389,7 @@ public sealed partial class JiboInteractionService
             return true;
         }
 
-        if (MatchesAny(
-                loweredTranscript,
-                "what robots do you look up to",
-                "what robots do you admire",
-                "what robots do you aspire to be like"))
+        if (PegasusQuipRoutes.ContainsLegacyPersonalityPhrase("robot_what_robots_look_up_to", loweredTranscript))
         {
             semanticIntent = "robot_what_robots_look_up_to";
             return true;
@@ -3954,6 +3477,8 @@ public sealed partial class JiboInteractionService
                 "what is your favorite",
                 "what's your favorite",
                 "what s your favorite",
+                "what are your favorite",
+                "who are your favorite",
                 "who is your favorite",
                 "who's your favorite",
                 "who s your favorite",
@@ -4003,6 +3528,8 @@ public sealed partial class JiboInteractionService
                 "can you play guitar",
                 "do you play guitar",
                 "can you swim",
+                "can you go swimming",
+                "do you do swimming",
                 "do you swim",
                 "can you cry",
                 "do you cry"))
@@ -4024,10 +3551,7 @@ public sealed partial class JiboInteractionService
             return true;
         }
 
-        if (Regex.IsMatch(
-                loweredTranscript,
-                @"^\s*do\s+you\s+(like|love|enjoy)\s+(the\s+)?(red|orange|yellow|green|blue|purple|violet|pink|black|white|brown|gray|grey)\s*$",
-                RegexOptions.CultureInvariant))
+        if (PegasusQuipRoutes.IsSpokenColorPreference(NormalizeCommandPhrase(loweredTranscript)))
         {
             semanticIntent = "robot_likes_color";
             return true;
@@ -4094,6 +3618,7 @@ public sealed partial class JiboInteractionService
             "singer" => "robot_favorite_singer",
             "song" => "robot_favorite_song",
             "sport" => "robot_favorite_sport",
+            "tv show" => "robot_favorite_tv_show",
             "video game" => "robot_favorite_video_game",
             "weather" => "robot_favorite_weather",
             _ => "robot_did_you_have_a_favorite"
@@ -4106,7 +3631,8 @@ public sealed partial class JiboInteractionService
         var mentionsList = loweredTranscript.Contains("shopping list", StringComparison.OrdinalIgnoreCase) ||
                            loweredTranscript.Contains("grocery list", StringComparison.OrdinalIgnoreCase) ||
                            loweredTranscript.Contains("to do list", StringComparison.OrdinalIgnoreCase) ||
-                           loweredTranscript.Contains("todo list", StringComparison.OrdinalIgnoreCase);
+                           loweredTranscript.Contains("todo list", StringComparison.OrdinalIgnoreCase) ||
+                           loweredTranscript.Contains("list of things to do", StringComparison.OrdinalIgnoreCase);
 
         if (!mentionsList) return false;
 
@@ -4123,13 +3649,11 @@ public sealed partial class JiboInteractionService
 
     private static bool IsFriendQuestion(string loweredTranscript)
     {
-        return MatchesAny(
+        return IsFriendRosterQuestion(NormalizeCommandPhrase(loweredTranscript)) ||
+               MatchesAny(
                    loweredTranscript,
                    "do you have friends",
-                   "who are your friends",
                    "are you friends",
-                   "are you and i friends",
-                   "are you and me friends",
                    "are you and jibo friends")
                || MatchesFriendQuestionPattern(loweredTranscript);
     }
@@ -4138,10 +3662,6 @@ public sealed partial class JiboInteractionService
     {
         return MatchesAny(
                    loweredTranscript,
-                   "are you my friend",
-                   "are you friends with me",
-                   "are we friends",
-                   "are we friends with each other",
                    "is jibo your friend",
                    "i am friends with you",
                    "i'm friends with you",
@@ -4158,8 +3678,6 @@ public sealed partial class JiboInteractionService
     {
         return MatchesAny(
                    loweredTranscript,
-                   "are we best friends",
-                   "are we best friends with each other",
                    "are you my best friend",
                    "are you best friends with me",
                    "are you and i best friends",
@@ -4182,6 +3700,12 @@ public sealed partial class JiboInteractionService
                    @"^\s*are you and\s+.+\s+friends\s*$",
                    RegexOptions.CultureInvariant);
     }
+
+    private static bool HasParsedFriendReferent(string? clientIntent, IReadOnlyDictionary<string, string> entities) =>
+        string.Equals(clientIntent, "isJiboFriendsWithPerson", StringComparison.OrdinalIgnoreCase) &&
+        (!string.IsNullOrWhiteSpace(entities.GetValueOrDefault("GivenName")) ||
+         !string.IsNullOrWhiteSpace(entities.GetValueOrDefault("given-name")) ||
+         !string.IsNullOrWhiteSpace(entities.GetValueOrDefault("loopMemberReferent")));
 
     private static bool MatchesBestFriendQuestionPattern(string loweredTranscript)
     {

@@ -14,6 +14,109 @@ public sealed partial class PostgreSqlCloudStateFacadeIntegrationTests
 {
     [PostgreSqlIntegrationFact]
     [Trait("Category", "PostgreSqlIntegration")]
+    public async Task BirthdayGreetingCanBeRecordedOnlyOnceAcrossReplicasAndSurvivesOrdinaryGreetings()
+    {
+        await using var database = await CloudStateTestDatabase.CreateAsync();
+        await using var sourceA = new PostgreSqlCloudStateDataSource(database.ConnectionString, 2);
+        await using var sourceB = new PostgreSqlCloudStateDataSource(database.ConnectionString, 2);
+        var store = new PostgreSqlCloudStateStore(sourceA, new PlaintextTestProtector());
+        var loop = store.AddLoop("Birthday Loop", null, "birthday-robot", "birthday-robot");
+        var first = new PostgreSqlGreetingPresenceRepository(sourceA);
+        var second = new PostgreSqlGreetingPresenceRepository(sourceB);
+        var date = new DateOnly(2026, 3, 14);
+        GreetingPresenceRecord Record(DateOnly? day) => new()
+        {
+            AccountId = loop.OwnerAccountId, LoopId = loop.LoopId, PersonId = "birthday-member",
+            LastGreetedUtc = DateTimeOffset.UtcNow, LastBirthdayGreetingDate = day
+        };
+
+        var claims = await Task.WhenAll(first.TryRecordBirthdayAsync(Record(date)), second.TryRecordBirthdayAsync(Record(date)));
+        Assert.Single(claims, claimed => claimed);
+        await second.UpsertAsync(Record(null));
+        Assert.False(await first.TryRecordBirthdayAsync(Record(date)));
+        var previous = Assert.Single(await second.ListAsync(loop.OwnerAccountId, loop.LoopId));
+        Assert.Equal(date, previous.LastBirthdayGreetingDate);
+        var nextMorning = previous.LastSeenUtc.AddDays(1);
+        await second.RecordInteractionAsync(new GreetingPresenceRecord
+        {
+            AccountId = loop.OwnerAccountId, LoopId = loop.LoopId, PersonId = "birthday-member", LastSeenUtc = nextMorning
+        }, nextMorning.AddHours(-1));
+        var updated = Assert.Single(await first.ListAsync(loop.OwnerAccountId, loop.LoopId));
+        Assert.Equal(nextMorning, updated.LastSeenUtc);
+        Assert.Equal(previous.LastGreetedUtc, updated.LastGreetedUtc);
+        Assert.Equal(date, updated.LastBirthdayGreetingDate);
+        Assert.True(await second.TryRecordBirthdayAsync(Record(date.AddYears(1))));
+    }
+
+    [PostgreSqlIntegrationFact]
+    [Trait("Category", "PostgreSqlIntegration")]
+    public async Task StockListenContext_PreservesRegistrationForTheLoopRoster()
+    {
+        await using var database = await CloudStateTestDatabase.CreateAsync();
+        await using var source = new PostgreSqlCloudStateDataSource(database.ConnectionString, 2);
+        var store = new PostgreSqlCloudStateStore(source, new PlaintextTestProtector());
+        var device = store.UpsertDevice(new DeviceRegistration
+        {
+            DeviceId = "roster-device",
+            RobotId = "roster-friendly-robot"
+        });
+        var loop = store.AddLoop("Roster", null, device.RobotId, device.RobotId);
+        var ownerEdge = $"openjibo-stock-owner-{loop.LoopId}";
+        var stockSession = new CloudSession { DeviceId = device.DeviceId };
+        var directSession = new CloudSession { DeviceId = device.DeviceId };
+        var linkedSession = new CloudSession { DeviceId = "roster-observed-runtime" };
+        Assert.True(store.BindObservedIdentityToDevice(linkedSession.DeviceId, device.DeviceId));
+
+        foreach (var (session, reportedId) in new[]
+                 {
+                     (stockSession, ownerEdge), (directSession, device.RobotId), (linkedSession, ownerEdge)
+                 })
+        {
+            var observedId = session.DeviceId;
+            store.ReinheritDialogMetadata(session);
+            var context = JsonSerializer.Serialize(new
+            {
+                runtime = new { loop = new { loopId = loop.LoopId, jibo = new { id = reportedId } } }
+            });
+            session.TurnState.ContextPayload = context;
+            Assert.True(SessionRobotIdentityBinder.TryBindFromContextPayload(session, context, store));
+            store.ReinheritDialogMetadata(session);
+
+            var turn = ProtocolToTurnContextMapper.MapListenMessage(new WebSocketMessageEnvelope(), session, "AUTO_FINALIZE");
+            Assert.Equal(observedId, session.DeviceId);
+            Assert.Equal(device.RobotId, turn.DeviceId);
+            var registeredId = Assert.IsType<string>(turn.Attributes["registeredRobotId"]);
+            Assert.Equal(loop.LoopId, JiboIdentityResolver.FindRegisteredRobotLoop(registeredId, store)?.LoopId);
+        }
+    }
+
+    [PostgreSqlIntegrationFact]
+    [Trait("Category", "PostgreSqlIntegration")]
+    public async Task LoopRemoval_SurvivesRobotRosterReplayOnAnotherReplica()
+    {
+        await using var database = await CloudStateTestDatabase.CreateAsync();
+        await using var sourceA = new PostgreSqlCloudStateDataSource(database.ConnectionString, 2);
+        await using var sourceB = new PostgreSqlCloudStateDataSource(database.ConnectionString, 2);
+        var portal = new PostgreSqlCloudStateStore(sourceA, new PlaintextTestProtector());
+        var robot = new PostgreSqlCloudStateStore(sourceB, new PlaintextTestProtector());
+        var loop = portal.AddLoop("Test Loop", null, "test-robot", "test-robot");
+        var stale = new LoopUserSnapshot("former-member", FirstName: "Former", AccountId: "former-account");
+        Assert.Equal(1, robot.SyncPeopleFromLoopUsers(loop.LoopId, "test-robot", [stale]));
+        var staleMember = Assert.Single(robot.GetLoopMembers(loop.LoopId), member => member.Id == stale.Id);
+
+        Assert.True(portal.RemoveLoopMember(loop.LoopId, stale.Id));
+        var repository = new PostgreSqlLoopMemberRepository(sourceB);
+        Assert.False(await repository.UpsertFromRosterAsync(loop.OwnerAccountId, staleMember));
+        Assert.Equal(0, robot.SyncPeopleFromLoopUsers(loop.LoopId, "test-robot",
+            [stale, stale with { Id = "alternate-local-id" }]));
+
+        Assert.DoesNotContain(portal.GetLoopMembers(loop.LoopId), member => member.Id == stale.Id);
+        Assert.Empty(portal.GetPeople(loop.LoopId));
+        Assert.Empty(portal.GetIdentityGraph(loop.LoopId).People);
+    }
+
+    [PostgreSqlIntegrationFact]
+    [Trait("Category", "PostgreSqlIntegration")]
     public async Task PortalOwnershipTransfer_RejectsOldSignedProofAcrossReplicas()
     {
         await using var database = await CloudStateTestDatabase.CreateAsync();
