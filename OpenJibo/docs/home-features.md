@@ -52,8 +52,9 @@ the brain. Everything is opt-in or has a switch in `.env`. See `.env.example` fo
 
 ## Morning hello
 - Jibo's own "I see you" greetings mostly stay on the robot, so the hello rides on the first
-  answer of the day: "Good morning, Makis! Right now it's 3 degrees with light snow..." and then
-  the answer (plain spoken answers only; weather cards and skills are left alone).
+  answer of the day: "Good morning, Makis! It's Wednesday, December 9. Right now it's 3 degrees with
+  light snow..." then the answer, then a fun fact (plain spoken answers only; weather cards and skills
+  are left alone).
 - If his greeting does reach the server, the first one of the day also gets the weather and a fun fact.
 - Off switch: `OPENJIBO_MORNING_HELLO=false`. Log line: `Morning hello: added ...`.
 

@@ -1,3 +1,4 @@
+using System.Globalization;
 using Jibo.Cloud.Application.Abstractions;
 using Jibo.Runtime.Abstractions;
 using Microsoft.Extensions.Logging;
@@ -23,8 +24,8 @@ public sealed partial class JiboInteractionService
 
     /// <summary>
     /// Jibo's own "I see you" greetings mostly stay on the robot, so the morning hello rides on
-    /// the first answer of the day instead: "Good morning, Makis! Right now it's 3 degrees..." and then
-    /// the answer. Only for plain spoken answers (not weather cards, games or skill launches).
+    /// the first answer of the day instead: "Good morning, Makis! It's Wednesday, December 9. Right now
+    /// it's 3 degrees..." then the answer, then a fun fact. Only for plain spoken answers (not weather cards, games or skill launches).
     /// </summary>
     private async Task<JiboInteractionDecision> AddFirstAnswerOfDayHelloAsync(
         TurnContext turn, JiboInteractionDecision decision, CancellationToken cancellationToken)
@@ -43,11 +44,33 @@ public sealed partial class JiboInteractionService
         if (!JiboDailyStats.TryClaimMorningHello(local)) return decision;
 
         var name = BuildRobotPerceptionSnapshot(ResolveGreetingPresenceProfile(turn))?.SpeakerName;
-        var hello = BuildFirstAnswerHello(local.Hour, name);
+        var before = new List<string> { BuildFirstAnswerHello(local.Hour, name), BuildTodaySentence(local) };
         var weather = await TryGetHomeWeatherSentenceAsync(turn, cancellationToken);
-        var prefix = string.IsNullOrWhiteSpace(weather) ? hello : hello + " " + weather;
-        logger?.LogInformation("Morning hello: added to the first answer of the day ({Intent}).", decision.IntentName);
-        return decision with { ReplyText = prefix + " " + decision.ReplyText.TrimStart() };
+        if (!string.IsNullOrWhiteSpace(weather)) before.Add(weather);
+        var fact = await TryGetFunFactSentenceAsync(cancellationToken);
+        logger?.LogInformation("Morning hello: added to the first answer of the day ({Intent}); weather={Weather}, fun fact={Fact}.",
+            decision.IntentName, weather is not null, fact is not null);
+        var reply = string.Join(" ", before) + " " + decision.ReplyText.Trim();
+        if (fact is not null) reply += " " + fact;
+        return decision with { ReplyText = reply };
+    }
+
+    /// <summary>"It's Wednesday, December 9."</summary>
+    internal static string BuildTodaySentence(DateTimeOffset local) =>
+        "It's " + local.ToString("dddd, MMMM d", CultureInfo.InvariantCulture) + ".";
+
+    private async Task<string?> TryGetFunFactSentenceAsync(CancellationToken cancellationToken)
+    {
+        if (funFactProvider is null) return null;
+        try
+        {
+            var fact = await funFactProvider.GetRandomFactAsync(cancellationToken);
+            return string.IsNullOrWhiteSpace(fact) ? null : "Here's a fun fact to start your day. " + fact.Trim();
+        }
+        catch (Exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            return null;
+        }
     }
 
     internal static string BuildFirstAnswerHello(int localHour, string? name)

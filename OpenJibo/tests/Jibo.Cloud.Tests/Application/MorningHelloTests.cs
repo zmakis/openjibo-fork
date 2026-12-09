@@ -48,4 +48,11 @@ public sealed class MorningHelloTests
         Assert.False(JiboDailyStats.TryClaimMorningHello(morning.AddHours(2)));
         Assert.True(JiboDailyStats.TryClaimMorningHello(morning.AddDays(1)));
     }
+
+    [Fact]
+    public void TodaySentence_SaysWeekdayMonthAndDay()
+    {
+        Assert.Equal("It's Wednesday, December 9.",
+            JiboInteractionService.BuildTodaySentence(new DateTimeOffset(2026, 12, 9, 7, 30, 0, TimeSpan.FromHours(-5))));
+    }
 }
