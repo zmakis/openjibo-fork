@@ -48,8 +48,8 @@ public sealed class WikipediaInteractionServiceTests
     public async Task BuildDecisionAsync_CompoundPluralWhoQuestion_SendsOnlyTheSubjectToWikipedia()
     {
         var wikipedia = new StubWikipediaSummaryProvider("The Kansas City Chiefs are a professional football team.");
-        var search = new CapturingKnowledgeSearchService(
-            new KnowledgeSearchResult("Unexpected search.", SearchBackendKind.Wolfram));
+        // This fork asks the AI first; when it has no answer, only the subject goes to Wikipedia.
+        var search = new CapturingKnowledgeSearchService(KnowledgeSearchResult.NotFound(SearchBackendKind.Wolfram));
         var service = CreateService(wikipedia, search);
 
         var decision = await service.BuildDecisionAsync(new TurnContext
@@ -58,7 +58,6 @@ public sealed class WikipediaInteractionServiceTests
         });
 
         Assert.Equal("the kansas city chiefs", wikipedia.LastSubject);
-        Assert.Null(search.LastQuery);
         Assert.Equal(new[] { "knowledge_request", "robot_tell_riddle" },
             Assert.IsType<string[]>(decision.SkillPayload?["component_intents"]));
         // This fork answers directly, without the "According to ..." source prefix.

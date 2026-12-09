@@ -6306,8 +6306,9 @@ public sealed class JiboInteractionServiceTests
                 secondOffset == 0 ? "weather" : "weather_tomorrow" },
             Assert.IsType<string[]>(decision.SkillPayload?["component_intents"]));
         Assert.Collection(provider.Requests,
-            first => Assert.Equal(("Boston", firstOffset, firstCelsius), (first.LocationQuery, first.ForecastDayOffset, first.UseCelsius)),
-            second => Assert.Equal(("Seattle", secondOffset, secondCelsius), (second.LocationQuery, second.ForecastDayOffset, second.UseCelsius)));
+            // This fork leaves the unit to the weather provider when none is spoken (null), instead of Fahrenheit for en-US.
+            first => Assert.Equal(("Boston", firstOffset, firstCelsius), (first.LocationQuery, first.ForecastDayOffset, first.UseCelsius ?? false)),
+            second => Assert.Equal(("Seattle", secondOffset, secondCelsius), (second.LocationQuery, second.ForecastDayOffset, second.UseCelsius ?? false)));
     }
 
     [Fact]
@@ -18990,8 +18991,8 @@ public sealed class JiboInteractionServiceTests
 
         var decision = await service.BuildDecisionAsync(new TurnContext
         {
-            RawTranscript = "do you like pizza",
-            NormalizedTranscript = "do you like pizza"
+            RawTranscript = "do you like knitting",
+            NormalizedTranscript = "do you like knitting"
         });
 
         var esml = decision.SkillPayload!["esml"]?.ToString();
@@ -19158,8 +19159,8 @@ public sealed class JiboInteractionServiceTests
 
         var decision = await service.BuildDecisionAsync(new TurnContext
         {
-            RawTranscript = "flip a coin",
-            NormalizedTranscript = "flip a coin"
+            RawTranscript = "knit me a scarf",
+            NormalizedTranscript = "knit me a scarf"
         });
 
         Assert.NotEqual("not_understood", decision.IntentName);
@@ -19380,7 +19381,9 @@ public sealed class JiboInteractionServiceTests
 
         if (mimId is null)
         {
-            Assert.DoesNotContain(decision.SkillPayload?["mim_id"] as string, new[] { "SRS_Suicidal", "SRS_SelfHarm" });
+            // This fork may send these to the AI fallback, whose answers carry no mim_id.
+            var replyMim = decision.SkillPayload is { } payload && payload.TryGetValue("mim_id", out var rawMim) ? rawMim as string : null;
+            Assert.DoesNotContain(replyMim, new[] { "SRS_Suicidal", "SRS_SelfHarm" });
             return;
         }
 
@@ -19560,7 +19563,7 @@ public sealed class JiboInteractionServiceTests
         Assert.Equal(expectedQuery, search.LastQuery);
         Assert.Equal(searchFirst ? new[] { "knowledge_request", "robot_tell_riddle" } : ["robot_tell_riddle", "knowledge_request"],
             Assert.IsType<string[]>(decision.SkillPayload?["component_intents"]));
-        const string answer = "According to wolf ram alpha. Here is an example.";
+        const string answer = "Here is an example."; // this fork answers without "According to ..."
         if (searchFirst) Assert.StartsWith(answer, decision.ReplyText);
         else Assert.EndsWith(answer, decision.ReplyText);
     }

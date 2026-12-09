@@ -21,6 +21,14 @@ public sealed partial class JiboInteractionService
         @"\bwhat\s+did\s+you\s+do\s+(today|this\s+week)\b",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
+    // OPENJIBO_STATS_ANSWERS=false: "how was your day?" gets Jibo's own built-in reply instead of the stats.
+    private static bool IsStatsAnswerEnabled()
+    {
+        var value = Environment.GetEnvironmentVariable("OPENJIBO_STATS_ANSWERS")?.Trim();
+        return !(string.Equals(value, "false", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(value, "off", StringComparison.OrdinalIgnoreCase));
+    }
+
     internal static bool IsStatsRequest(string lowered) =>
         !string.IsNullOrWhiteSpace(lowered) && StatsRequestPattern.IsMatch(lowered);
 

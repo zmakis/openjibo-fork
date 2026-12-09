@@ -55,7 +55,7 @@ public sealed partial class JiboInteractionService
             return tvDecision;
 
         if (!string.Equals(messageType, "TRIGGER", StringComparison.OrdinalIgnoreCase) &&
-            !isSkillOwnedListen && IsStatsRequest(lowered))
+            !isSkillOwnedListen && IsStatsAnswerEnabled() && IsStatsRequest(lowered))
             return BuildStatsDecision(lowered, referenceLocalTime);
 
         if (!string.Equals(messageType, "TRIGGER", StringComparison.OrdinalIgnoreCase) &&
