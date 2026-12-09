@@ -203,9 +203,40 @@ public sealed class WhisperServerBufferedAudioSttStrategy(
         }
     }
 
+    // Main server first; on a failure or timeout, the backup (see WhisperServerFailover), without flapping.
     private async Task<string> PostInferenceAsync(string wavPath, string? languageOverride, CancellationToken cancellationToken)
     {
-        var baseUrl = _options.WhisperServerUrl!.TrimEnd('/');
+        var primary = _options.WhisperServerUrl!.TrimEnd('/');
+        var backup = WhisperServerFailover.FallbackUrl(primary);
+        if (backup is null) return await PostInferenceToAsync(primary, wavPath, languageOverride, cancellationToken);
+
+        if (WhisperServerFailover.ShouldTryPrimary(DateTimeOffset.UtcNow))
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(WhisperServerFailover.PrimaryTimeout);
+            try
+            {
+                var body = await PostInferenceToAsync(primary, wavPath, languageOverride, timeout.Token);
+                if (WhisperServerFailover.MarkPrimaryUp())
+                    logger.LogWarning("Whisper: main server {Url} is back; using it again.", primary);
+                return body;
+            }
+            catch (Exception exception) when (!cancellationToken.IsCancellationRequested &&
+                                              exception is HttpRequestException or TaskCanceledException
+                                                  or OperationCanceledException or InvalidOperationException)
+            {
+                if (WhisperServerFailover.MarkPrimaryDown(DateTimeOffset.UtcNow))
+                    logger.LogWarning("Whisper: main server {Url} not answering ({Error}); using the backup {Backup}.",
+                        primary, exception.GetType().Name, backup);
+            }
+        }
+
+        return await PostInferenceToAsync(backup, wavPath, languageOverride, cancellationToken);
+    }
+
+    private async Task<string> PostInferenceToAsync(string baseUrl, string wavPath, string? languageOverride,
+        CancellationToken cancellationToken)
+    {
         var endpoint = $"{baseUrl}/inference";
         await using var fileStream = File.OpenRead(wavPath);
         using var content = new MultipartFormDataContent();

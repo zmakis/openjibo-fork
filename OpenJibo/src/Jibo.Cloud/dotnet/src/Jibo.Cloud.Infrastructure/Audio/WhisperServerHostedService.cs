@@ -33,7 +33,11 @@ public sealed class WhisperServerHostedService(
             return;
         }
 
-        if (!TryParseLoopbackEndpoint(resolved.WhisperServerUrl, out var host, out var port))
+        // A remote main server (e.g. a GPU PC) still gets this local one as its backup (fork).
+        var localUrl = WhisperServerFailover.IsLoopback(resolved.WhisperServerUrl)
+            ? resolved.WhisperServerUrl
+            : WhisperServerFailover.FallbackUrl(resolved.WhisperServerUrl);
+        if (!TryParseLoopbackEndpoint(localUrl, out var host, out var port))
         {
             logger.LogInformation(
                 "whisper-server autostart skipped because WhisperServerUrl is not loopback ({Url})",

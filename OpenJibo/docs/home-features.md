@@ -117,6 +117,11 @@ the brain. Everything is opt-in or has a switch in `.env`. See `.env.example` fo
   `OPENJIBO_STT_WHISPER_ALLOWED_LANGUAGES` (default `en,el`), the same recording is re-read
   as English. Set `any` to keep every detected language.
 
+- GPU Whisper on another PC: `OPENJIBO_STT_WHISPER_SERVER_URL=http://<pc>:8090` (a Titan Xp answers in
+  ~0.35 s vs 5-6 s on the VM CPU). The VM's own whisper-server stays running as a backup: if the PC
+  doesn't answer within 8 s, turns use the backup and the PC is left alone for 5 minutes (no flapping),
+  then tried again. Logs: `Whisper: main server ... not answering` / `... is back`.
+
 ## Server reliability
 - `scripts/self-hosted/home-server-watchdog.sh` (installed by `install-watchdog.sh`) cleans
   disk space at 85% and restarts the HTTPS proxy if needed.
