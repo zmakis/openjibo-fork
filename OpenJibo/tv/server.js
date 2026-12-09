@@ -351,6 +351,11 @@ for z in /sys/class/thermal/thermal_zone*; do [ -r $z/temp ] && echo "@temp $(ca
 for h in /sys/class/hwmon/hwmon*; do n=$(cat $h/name 2>/dev/null | tr ' ' _); for t in $h/temp*_input; do [ -r $t ] && echo "@temp $n $(cat $t)"; done; done;
 for p in /sys/class/power_supply/*; do [ -r $p/uevent ] && sed "s|^|@ps $(basename $p) |" $p/uevent; done;
 df -k / /var 2>/dev/null | sed 's/^/@df /';
+echo "@ncpu $(grep -c ^processor /proc/cpuinfo)"; echo "@kernel $(uname -r)"; echo "@procs $(ls -d /proc/[0-9]* 2>/dev/null | wc -l)";
+for f in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_cur_freq; do [ -r $f ] && echo "@freq $(cat $f)"; done;
+for h in /sys/class/hwmon/hwmon*; do for f in $h/fan*_input; do [ -r $f ] && echo "@fan $(cat $h/name 2>/dev/null | tr ' ' _) $(cat $f)"; done; done;
+grep -E '^ *wlan[0-9]:' /proc/net/wireless 2>/dev/null | sed 's/^/@wifi /';
+echo "@ip $(ip -4 -o addr show wlan0 2>/dev/null | awk '{print $4}' | head -1)";
 echo "@vol $(amixer -c 2 sget 'Media Out' 2>/dev/null | grep -o '\[[0-9]*%\]' | head -1)"`;
 
 let robotCache = null; // { at, data }
@@ -376,7 +381,16 @@ function parseRobot(text) {
       if (eq > 0) (ps[rest[0]] = ps[rest[0]] || {})[rest[1].slice(0, eq).replace(/^POWER_SUPPLY_/, "")] = rest.slice(1).join(" ").slice(eq + 1);
     } else if (tag === "@df" && rest.length >= 5 && /%$/.test(rest[3])) {
       if (!data.disks.some(d => d.mount === rest[4])) data.disks.push({ mount: rest[4], usedPct: parseInt(rest[3], 10) });
-    } else if (tag === "@vol") data.tvVolume = (rest[0] || "").replace(/[\[\]]/g, "") || null;
+    } else if (tag === "@ncpu") data.cores = +rest[0] || null;
+    else if (tag === "@kernel") data.kernel = rest[0] || null;
+    else if (tag === "@procs") data.processes = +rest[0] || null;
+    else if (tag === "@freq") (data.cpuMhz = data.cpuMhz || []).push(Math.round(+rest[0] / 1000));
+    else if (tag === "@fan" && rest.length >= 2) (data.fans = data.fans || []).push({ name: rest[0], rpm: +rest[1] });
+    else if (tag === "@wifi" && rest.length >= 4) {
+      // /proc/net/wireless: "wlan0: status link level noise ..."
+      data.wifi = { iface: rest[0].replace(":", ""), link: parseFloat(rest[2]), level: parseFloat(rest[3]) };
+    } else if (tag === "@ip") data.ip = (rest[0] || "").split("/")[0] || null;
+    else if (tag === "@vol") data.tvVolume = (rest[0] || "").replace(/[\[\]]/g, "") || null;
   }
   for (const [name, p] of Object.entries(ps)) {
     const num = (k, div) => p[k] != null && isFinite(+p[k]) ? Math.round(+p[k] / div * 100) / 100 : null;

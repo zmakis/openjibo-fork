@@ -1,6 +1,9 @@
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Jibo.Cloud.Infrastructure.Audio;
 using Jibo.Cloud.Application.Abstractions;
 using Jibo.Cloud.Application.Services;
 
@@ -29,18 +32,25 @@ internal static class JiboSettingsPage
         app.MapGet(Path + "/robot", async (HttpContext context) =>
         {
             if (!Authorize(context, out var denied)) return denied;
+            JsonObject robot;
             var tv = Environment.GetEnvironmentVariable("OPENJIBO_TV_URL")?.Trim().TrimEnd('/');
-            if (string.IsNullOrEmpty(tv))
-                return Results.Json(new { online = false, error = "Set OPENJIBO_TV_URL (the TV helper reads the robot's status)." });
-            try
+            if (string.IsNullOrEmpty(tv) || !Uri.TryCreate(tv, UriKind.Absolute, out _))
+                robot = new JsonObject { ["online"] = false, ["error"] = "Set OPENJIBO_TV_URL (the TV helper reads the robot's status)." };
+            else
             {
-                var json = await RobotHttp.GetStringAsync(tv + "/robot", context.RequestAborted);
-                return Results.Content(json, "application/json");
+                try
+                {
+                    var json = await RobotHttp.GetStringAsync(tv + "/robot", context.RequestAborted);
+                    robot = JsonNode.Parse(json) as JsonObject ?? new JsonObject { ["online"] = false };
+                }
+                catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException)
+                {
+                    robot = new JsonObject { ["online"] = false, ["error"] = "The TV helper did not answer." };
+                }
             }
-            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
-            {
-                return Results.Json(new { online = false, error = "The TV helper did not answer." });
-            }
+
+            robot["server"] = BuildServerStatus();
+            return Results.Content(robot.ToJsonString(), "application/json");
         });
 
         app.MapPost(Path, async (HttpContext context) =>
@@ -93,6 +103,41 @@ internal static class JiboSettingsPage
                 ? Results.Redirect(Path + "?saved=1")
                 : Results.Content("Could not save the settings file.", "text/plain", statusCode: 500);
         });
+    }
+
+    // What the server itself is using: speech recognition (GPU PC or backup), TV, house, faces, photo model.
+    // Only on/off and host names, never keys or tokens.
+    private static JsonObject BuildServerStatus()
+    {
+        static string? Env(string name)
+        {
+            var value = Environment.GetEnvironmentVariable(name)?.Trim();
+            return string.IsNullOrEmpty(value) || value.Equals("off", StringComparison.OrdinalIgnoreCase) ? null : value;
+        }
+
+        static string? HostOf(string? url) =>
+            url is not null && Uri.TryCreate(url, UriKind.Absolute, out var uri) ? uri.Host + (uri.IsDefaultPort ? "" : ":" + uri.Port) : null;
+
+        var whisperUrl = Env("OPENJIBO_STT_WHISPER_SERVER_URL");
+        var backup = WhisperServerFailover.FallbackUrl(whisperUrl);
+        string whisperMode;
+        if (whisperUrl is null) whisperMode = "built-in";
+        else if (backup is null || WhisperServerFailover.ShouldTryPrimary(DateTimeOffset.UtcNow)) whisperMode = "main";
+        else whisperMode = "backup";
+
+        return new JsonObject
+        {
+            ["uptimeSec"] = (long)(DateTime.UtcNow - System.Diagnostics.Process.GetCurrentProcess().StartTime.ToUniversalTime()).TotalSeconds,
+            ["whisperMode"] = whisperMode,
+            ["whisperHost"] = HostOf(whisperUrl),
+            ["whisperBackup"] = HostOf(backup),
+            ["tv"] = Env("OPENJIBO_TV_URL") is not null,
+            ["house"] = Env("OPENJIBO_HA_URL") is not null && Env("OPENJIBO_HA_TOKEN") is not null,
+            ["faces"] = Env("OPENJIBO_FACES_URL") is not null,
+            ["camera"] = Env("OPENJIBO_JIBO_CAMERA_URL") is not null,
+            ["photoModel"] = Env("OPENJIBO_VISION_MODEL"),
+            ["morningHello"] = Environment.GetEnvironmentVariable("OPENJIBO_MORNING_HELLO")?.Trim().ToLowerInvariant() is not ("false" or "off")
+        };
     }
 
     private static bool Authorize(HttpContext context, out IResult denied)
@@ -153,9 +198,9 @@ internal static class JiboSettingsPage
         {
             var channel = data.TvChannels[i];
             tvRows.Append($"""
-                <div class="feed">
+                <div class="ch">
                   <label><input type="checkbox" name="tv" value="{H(channel.Url)}"{(channel.Enabled ? " checked" : "")}> {H(channel.Name)}</label>
-                  <input type="text" class="alias" name="tvAlias{i}" value="{H(channel.Aliases)}" placeholder="other names Jibo may hear, e.g. sky">
+                  <input type="text" name="tvAlias{i}" value="{H(channel.Aliases)}" placeholder="other names Jibo may hear">
                   <span class="url">{H(channel.Url)}</span>
                   <label class="rm"><input type="checkbox" name="tvRemove" value="{H(channel.Url)}"> remove</label>
                 </div>
@@ -166,100 +211,220 @@ internal static class JiboSettingsPage
         return $$"""
             <!DOCTYPE html>
             <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-            <title>Jibo settings</title>
+            <title>Jibo control</title>
             <style>
-              body { font-family: system-ui, sans-serif; max-width: 640px; margin: 24px auto; padding: 0 16px; color: #1d2433; background: #f6f7fb; }
-              h1 { font-size: 1.6rem; margin-bottom: 4px; } h2 { font-size: 1.15rem; margin-top: 28px; }
-              .card { background: #fff; border-radius: 12px; padding: 16px 18px; box-shadow: 0 1px 3px rgba(0,0,0,.08); }
-              .feed { padding: 10px 0; border-bottom: 1px solid #eef0f4; } .feed:last-child { border-bottom: 0; }
-              .feed label { font-size: 1.05rem; cursor: pointer; } input[type=checkbox] { transform: scale(1.3); margin-right: 8px; }
-              .url { display: block; color: #8a91a3; font-size: .8rem; margin-left: 30px; word-break: break-all; }
-              .rm { font-size: .85rem !important; color: #b4483c; margin-left: 30px; }
-              input[type=text], input[type=url], input[type=number] { width: 100%; box-sizing: border-box; padding: 8px; margin: 4px 0 10px; border: 1px solid #d5d9e2; border-radius: 8px; font-size: 1rem; }
-              button { background: #2f6fed; color: #fff; border: 0; border-radius: 10px; padding: 12px 22px; font-size: 1.05rem; margin-top: 18px; cursor: pointer; }
-              .saved { background: #e5f6ea; color: #1d6b35; padding: 10px 14px; border-radius: 10px; margin: 12px 0; }
-              .hint { color: #5d6476; font-size: .9rem; }
-              .alias { margin: 6px 0 0 30px !important; width: calc(100% - 30px) !important; font-size: .9rem !important; padding: 5px 8px !important; }
-              .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; background: #c3c8d4; margin-left: 6px; vertical-align: middle; }
-              .dot.on { background: #2ea44f; } .dot.off { background: #d1453b; }
-              .rgrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 4px 20px; }
-              .rgrid h3 { font-size: .8rem; text-transform: uppercase; letter-spacing: .06em; color: #5d6476; margin: 6px 0; }
-              .rrow { display: flex; flex-wrap: wrap; justify-content: space-between; font-size: .88rem; padding: 3px 0; white-space: pre; }
-              .rrow b { font-weight: 600; } .rrow b.warn { color: #c4621b; }
-              .bar { flex-basis: 100%; height: 4px; background: #eef0f4; border-radius: 2px; margin-top: 3px; } .bar i { display: block; height: 100%; border-radius: 2px; }
-              textarea { width: 100%; box-sizing: border-box; min-height: 110px; padding: 8px; border: 1px solid #d5d9e2; border-radius: 8px; font: .85rem monospace; }
+              :root { --bg: #060b16; --panel: rgba(13, 24, 44, .82); --line: #17305a; --glow: #19d3ff; --text: #d8e6ff; --dim: #6f86ad; --warn: #ffb347; --bad: #ff5d6c; --ok: #3ef0a0; }
+              * { box-sizing: border-box; }
+              body { margin: 0; font-family: "Segoe UI", system-ui, sans-serif; color: var(--text); min-height: 100vh;
+                background: radial-gradient(ellipse at 20% 0%, #0d2348 0%, transparent 55%), radial-gradient(ellipse at 90% 100%, #1a0f3d 0%, transparent 50%), var(--bg); }
+              body::before { content: ""; position: fixed; inset: 0; pointer-events: none; opacity: .35;
+                background-image: radial-gradient(1px 1px at 12% 30%, #fff, transparent), radial-gradient(1px 1px at 72% 18%, #9cf, transparent),
+                  radial-gradient(1px 1px at 40% 80%, #fff, transparent), radial-gradient(1px 1px at 88% 62%, #cdf, transparent), radial-gradient(1px 1px at 25% 65%, #8bf, transparent); }
+              header { position: sticky; top: 0; z-index: 5; display: flex; align-items: center; gap: 22px; padding: 14px 28px;
+                background: rgba(6, 11, 22, .9); border-bottom: 1px solid var(--line); backdrop-filter: blur(6px); }
+              .logo { font-weight: 800; letter-spacing: .32em; color: var(--glow); text-shadow: 0 0 12px rgba(25, 211, 255, .6); font-size: 1.15rem; }
+              nav { display: flex; gap: 6px; flex: 1; }
+              nav a { color: var(--dim); text-decoration: none; padding: 8px 18px; border-radius: 8px; border: 1px solid transparent; font-weight: 600; letter-spacing: .08em; font-size: .85rem; text-transform: uppercase; }
+              nav a:hover { color: var(--text); }
+              nav a.active { color: var(--glow); border-color: var(--line); background: rgba(25, 211, 255, .08); box-shadow: inset 0 0 12px rgba(25, 211, 255, .12); }
+              .save { background: linear-gradient(180deg, #1aa3ff, #0b5fd6); color: #fff; border: 0; border-radius: 8px; padding: 9px 22px; font-weight: 700; letter-spacing: .08em; cursor: pointer; box-shadow: 0 0 14px rgba(26, 163, 255, .45); }
+              main { max-width: 1400px; margin: 0 auto; padding: 22px 28px 60px; position: relative; }
+              section { display: none; } section.active { display: block; }
+              .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 16px; }
+              .wide { grid-column: 1 / -1; }
+              .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px; box-shadow: 0 0 24px rgba(10, 60, 140, .18), inset 0 1px 0 rgba(255, 255, 255, .03); }
+              .panel h3 { margin: 0 0 12px; font-size: .78rem; letter-spacing: .2em; text-transform: uppercase; color: var(--glow); display: flex; justify-content: space-between; align-items: center; }
+              .panel h3 small { color: var(--dim); letter-spacing: .05em; text-transform: none; font-weight: 400; }
+              .hint { color: var(--dim); font-size: .85rem; margin: 0 0 12px; }
+              .rrow { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; padding: 5px 0; font-size: .88rem; border-bottom: 1px solid rgba(23, 48, 90, .45); }
+              .rrow:last-child { border-bottom: 0; } .rrow span { color: var(--dim); } .rrow b { font-family: Consolas, monospace; font-weight: 600; }
+              .rrow b.warn { color: var(--warn); } .rrow b.bad { color: var(--bad); } .rrow b.ok { color: var(--ok); }
+              .bar { flex-basis: 100%; height: 4px; background: #0c1a33; border-radius: 3px; margin-top: 5px; overflow: hidden; }
+              .bar i { display: block; height: 100%; border-radius: 3px; background: linear-gradient(90deg, #0b7cff, var(--glow)); box-shadow: 0 0 8px var(--glow); }
+              .bar i.warn { background: linear-gradient(90deg, #ff8a00, var(--warn)); box-shadow: 0 0 8px var(--warn); }
+              .pill { display: inline-block; font-size: .7rem; padding: 2px 9px; border-radius: 20px; border: 1px solid var(--line); color: var(--dim); letter-spacing: .1em; }
+              .pill.on { color: var(--ok); border-color: rgba(62, 240, 160, .4); box-shadow: 0 0 8px rgba(62, 240, 160, .25); }
+              .pill.off { color: var(--bad); border-color: rgba(255, 93, 108, .4); }
+              .big { font-size: 2rem; font-weight: 700; font-family: Consolas, monospace; color: #fff; text-shadow: 0 0 14px rgba(25, 211, 255, .5); }
+              .chgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 10px; max-height: 62vh; overflow: auto; padding-right: 4px; }
+              .ch { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; background: rgba(8, 16, 32, .7); }
+              .ch label { cursor: pointer; font-weight: 600; } .ch .url { display: block; color: var(--dim); font-size: .7rem; word-break: break-all; margin-top: 4px; }
+              .ch .rm, .feed .rm { color: var(--bad); font-size: .75rem; margin-top: 4px; display: inline-block; }
+              .feed { padding: 9px 0; border-bottom: 1px solid rgba(23, 48, 90, .45); } .feed:last-child { border-bottom: 0; }
+              .feed .url { display: block; color: var(--dim); font-size: .72rem; margin-left: 28px; word-break: break-all; }
+              input[type=checkbox] { accent-color: var(--glow); transform: scale(1.2); margin-right: 8px; }
+              input[type=text], input[type=url], input[type=number], textarea { width: 100%; background: #07101f; color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; font-size: .9rem; margin: 5px 0 12px; }
+              input:focus, textarea:focus { outline: none; border-color: var(--glow); box-shadow: 0 0 8px rgba(25, 211, 255, .35); }
+              .ch input[type=text] { margin: 6px 0 0; padding: 5px 8px; font-size: .8rem; }
+              textarea { min-height: 130px; font-family: Consolas, monospace; font-size: .8rem; }
+              label.field { display: block; color: var(--dim); font-size: .8rem; letter-spacing: .05em; }
+              .toast { position: fixed; right: 24px; bottom: 24px; background: rgba(62, 240, 160, .12); border: 1px solid var(--ok); color: var(--ok); padding: 10px 18px; border-radius: 10px; box-shadow: 0 0 16px rgba(62, 240, 160, .3); }
+              .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--dim); display: inline-block; }
+              .dot.on { background: var(--ok); box-shadow: 0 0 10px var(--ok); } .dot.off { background: var(--bad); box-shadow: 0 0 10px var(--bad); }
+              #rs-when { color: var(--dim); font-size: .75rem; margin-top: 12px; }
+              @media (max-width: 700px) { header { flex-wrap: wrap; gap: 10px; padding: 10px 14px; } main { padding: 14px; } nav a { padding: 6px 10px; } }
             </style></head><body>
-            <h1>Jibo settings</h1>
-            <p class="hint">Changes apply from Jibo's next question. No restart needed.</p>
-            {{(saved ? "<div class=\"saved\">Saved.</div>" : "")}}
-            <h2>Robot status <span id="rs-dot" class="dot"></span></h2>
-            <div class="card" id="rs"><p class="hint">Asking Jibo…</p></div>
-            <p class="hint" id="rs-when"></p>
-            <form method="post">
-              <h2>Greek newspapers</h2>
-              <p class="hint">Say "Hey Jibo, read me the Greek news". He reads the headlines in English and shows the Greek ones on his face.</p>
-              <div class="card">{{rows}}</div>
-              <h2>Add another feed</h2>
-              <div class="card">
-                <label>Name<input type="text" name="newName" placeholder="e.g. Kathimerini"></label>
-                <label>RSS feed address<input type="url" name="newUrl" placeholder="https://..."></label>
-              </div>
-              <h2>Screen</h2>
-              <div class="card"><label><input type="checkbox" name="showGreek" value="1"{{(data.ShowGreekOnScreen ? " checked" : "")}}> Show the Greek headlines on Jibo's face</label></div>
-              <h2>How many headlines</h2>
-              <div class="card"><input type="number" name="maxHeadlines" min="1" max="10" value="{{data.MaxHeadlines}}"></div>
-              <h2>Jibo TV channels</h2>
-              <p class="hint">Say "Hey Jibo, show me Alpha" to watch, "Hey Jibo, stop TV" (or tap his screen) to stop, and "what channels do you have" for the list. Ticked channels are the ones he knows.</p>
-              <div class="card">{{tvRows}}</div>
-              <h2>Add a TV channel</h2>
-              <div class="card">
-                <label>Name (what you'll say)<input type="text" name="tvName" placeholder="e.g. Alpha"></label>
-                <label>Other names Jibo may hear (optional, comma separated)<input type="text" name="tvAliases" placeholder="e.g. alfa"></label>
-                <label>Stream address (.m3u8)<input type="url" name="tvUrl" placeholder="https://..."></label>
-                <label>Or paste a whole M3U playlist (adds every channel in it)<textarea name="tvPlaylist" placeholder="#EXTM3U&#10;#EXTINF:-1,Alpha&#10;https://..."></textarea></label>
-              </div>
-              <h2>TV switches off after (minutes)</h2>
-              <div class="card"><input type="number" name="tvMaxMinutes" min="5" max="600" value="{{data.TvMaxMinutes}}"></div>
-              <button type="submit">Save</button>
+            <form method="post" id="f">
+            <header>
+              <span class="logo">JIBO</span><span id="rs-dot" class="dot" title="Is Jibo answering?"></span>
+              <nav>
+                <a href="#status" data-tab="status">Status</a>
+                <a href="#tv" data-tab="tv">TV</a>
+                <a href="#news" data-tab="news">News</a>
+              </nav>
+              <button type="submit" class="save">SAVE</button>
+            </header>
+            <main>
+              <section id="tab-status">
+                <div class="grid" id="rs"><div class="panel"><h3>Robot status</h3><p class="hint">Asking Jibo…</p></div></div>
+                <div id="rs-when"></div>
+              </section>
+
+              <section id="tab-tv">
+                <div class="grid">
+                  <div class="panel wide">
+                    <h3>Channels <small>ticked = Jibo knows it · "Hey Jibo, show me Alpha" · "stop TV" · "what channels do you have"</small></h3>
+                    <div class="chgrid">{{tvRows}}</div>
+                  </div>
+                  <div class="panel">
+                    <h3>Add a channel</h3>
+                    <label class="field">Name (what you'll say)<input type="text" name="tvName" placeholder="e.g. Alpha"></label>
+                    <label class="field">Other names Jibo may hear (comma separated)<input type="text" name="tvAliases" placeholder="e.g. alfa"></label>
+                    <label class="field">Stream address (.m3u8)<input type="url" name="tvUrl" placeholder="https://..."></label>
+                  </div>
+                  <div class="panel">
+                    <h3>Paste a playlist</h3>
+                    <p class="hint">Adds every channel in an M3U playlist.</p>
+                    <textarea name="tvPlaylist" placeholder="#EXTM3U&#10;#EXTINF:-1,Alpha&#10;https://..."></textarea>
+                  </div>
+                  <div class="panel">
+                    <h3>Switch-off timer</h3>
+                    <label class="field">TV turns itself off after (minutes)<input type="number" name="tvMaxMinutes" min="5" max="600" value="{{data.TvMaxMinutes}}"></label>
+                  </div>
+                </div>
+              </section>
+
+              <section id="tab-news">
+                <div class="grid">
+                  <div class="panel wide">
+                    <h3>Greek newspapers <small>"Hey Jibo, read me the Greek news"</small></h3>
+                    {{rows}}
+                  </div>
+                  <div class="panel">
+                    <h3>Add a feed</h3>
+                    <label class="field">Name<input type="text" name="newName" placeholder="e.g. Kathimerini"></label>
+                    <label class="field">RSS feed address<input type="url" name="newUrl" placeholder="https://..."></label>
+                  </div>
+                  <div class="panel">
+                    <h3>On screen</h3>
+                    <label><input type="checkbox" name="showGreek" value="1"{{(data.ShowGreekOnScreen ? " checked" : "")}}> Show the Greek headlines on Jibo's face</label>
+                    <label class="field" style="margin-top:14px">How many headlines<input type="number" name="maxHeadlines" min="1" max="10" value="{{data.MaxHeadlines}}"></label>
+                  </div>
+                </div>
+              </section>
+            </main>
             </form>
+            {{(saved ? "<div class=\"toast\" id=\"toast\">✓ Saved. Applies from Jibo's next question.</div>" : "")}}
             <script>
             (function () {
+              // ---- tabs ----
+              var tabs = ['status', 'tv', 'news'];
+              function show(name) {
+                if (tabs.indexOf(name) < 0) name = 'status';
+                tabs.forEach(function (t) {
+                  document.getElementById('tab-' + t).className = t === name ? 'active' : '';
+                  document.querySelector('nav a[data-tab="' + t + '"]').className = t === name ? 'active' : '';
+                });
+                try { sessionStorage.setItem('jiboTab', name); } catch (e) { }
+              }
+              window.addEventListener('hashchange', function () { show(location.hash.slice(1)); });
+              var start = location.hash.slice(1);
+              if (!start) { try { start = sessionStorage.getItem('jiboTab') || 'status'; } catch (e) { start = 'status'; } }
+              show(start);
+              // Come back to the same tab after saving.
+              document.getElementById('f').addEventListener('submit', function () {
+                var t = 'status'; tabs.forEach(function (x) { if (document.getElementById('tab-' + x).className) t = x; });
+                this.action = location.pathname + '#' + t;
+              });
+              var toast = document.getElementById('toast');
+              if (toast) setTimeout(function () { toast.style.display = 'none'; }, 4000);
+
+              // ---- robot status ----
               var box = document.getElementById('rs'), dot = document.getElementById('rs-dot'), when = document.getElementById('rs-when');
               function esc(s) { return String(s).replace(/[&<>"]/g, function (c) { return '&#' + c.charCodeAt(0) + ';'; }); }
-              function row(label, value, pct, warn) {
-                var bar = pct == null ? '' : '<div class="bar"><i style="width:' + Math.max(0, Math.min(100, pct)) + '%;background:' + (warn ? '#d9822b' : '#2f6fed') + '"></i></div>';
-                return '<div class="rrow"><span>' + esc(label) + '</span><b' + (warn ? ' class="warn"' : '') + '>' + esc(value) + '</b>' + bar + '</div>';
+              function row(label, value, pct, level) {
+                var cls = level ? ' class="' + level + '"' : '';
+                var bar = pct == null ? '' : '<div class="bar"><i' + cls + ' style="width:' + Math.max(2, Math.min(100, pct)) + '%"></i></div>';
+                return '<div class="rrow"><span>' + esc(label) + '</span><b' + cls + '>' + esc(value) + '</b>' + bar + '</div>';
               }
+              function panel(title, body, extra) { return '<div class="panel' + (extra || '') + '"><h3>' + title + '</h3>' + body + '</div>'; }
+              function pill(on, yes, no) { return '<span class="pill ' + (on ? 'on' : 'off') + '">' + (on ? (yes || 'ON') : (no || 'OFF')) + '</span>'; }
               function nice(n) { return n.replace(/[-_]?therm(al)?$/i, '').replace(/[_-]/g, ' ') || 'sensor'; }
-              function uptime(s) { var d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60); return (d ? d + ' d ' : '') + (d || h ? h + ' h ' : '') + m + ' min'; }
+              function uptime(s) { var d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60); return (d ? d + 'd ' : '') + (d || h ? h + 'h ' : '') + m + 'm'; }
+              function serverPanel(v) {
+                if (!v) return '';
+                var w = v.whisperMode === 'main' ? '<b class="ok">' + esc(v.whisperHost || 'main') + '</b>'
+                  : v.whisperMode === 'backup' ? '<b class="warn">backup (' + esc(v.whisperBackup || 'this VM') + ')</b>' : '<b>built in</b>';
+                var h = '<div class="rrow"><span>Speech (Whisper)</span>' + w + '</div>';
+                h += row('Server running for', uptime(v.uptimeSec || 0));
+                h += '<div class="rrow"><span>Jibo TV</span>' + pill(v.tv) + '</div>';
+                h += '<div class="rrow"><span>House report</span>' + pill(v.house) + '</div>';
+                h += '<div class="rrow"><span>Face memory</span>' + pill(v.faces) + '</div>';
+                h += '<div class="rrow"><span>Live camera</span>' + pill(v.camera) + '</div>';
+                h += '<div class="rrow"><span>Morning hello</span>' + pill(v.morningHello) + '</div>';
+                if (v.photoModel) h += row('Photo model', v.photoModel);
+                return panel('Server', h);
+              }
               function render(r) {
                 dot.className = 'dot ' + (r.online ? 'on' : 'off');
-                if (!r.online) { box.innerHTML = '<p class="hint">Jibo is not answering. ' + esc(r.error || '') + '</p>'; return; }
-                var h = '<div class="rgrid"><div><h3>System</h3>';
-                if (r.uptimeSec != null) h += row('Awake for', uptime(r.uptimeSec));
-                if (r.load) h += row('CPU load (4 cores)', r.load[0].toFixed(2), r.load[0] / 4 * 100, r.load[0] > 3.5);
-                if (r.memTotalMb) { var used = r.memTotalMb - (r.memFreeMb || 0); h += row('Memory', used + ' / ' + r.memTotalMb + ' MB', used / r.memTotalMb * 100, used / r.memTotalMb > 0.9); }
-                (r.disks || []).forEach(function (d) { h += row('Disk ' + d.mount, d.usedPct + '% full', d.usedPct, d.usedPct > 90); });
-                if (r.tvVolume) h += row('TV volume', r.tvVolume);
-                h += row('TV', r.tvPlaying ? 'playing ' + r.tvPlaying : 'off');
-                h += '</div><div><h3>Temperatures</h3>';
-                if (!(r.temps || []).length) h += '<p class="hint">No sensors found.</p>';
-                (r.temps || []).forEach(function (t) { h += row(nice(t.name), t.c.toFixed(1) + ' °C', t.c, t.c >= 70); });
-                h += '</div><div><h3>Power</h3>';
-                if (!(r.power || []).length) h += '<p class="hint">No battery information found.</p>';
-                (r.power || []).forEach(function (p) {
+                var h = '';
+                if (!r.online) {
+                  h += panel('Robot <small>offline</small>', '<p class="hint">Jibo is not answering. ' + esc(r.error || '') + '</p>');
+                  box.innerHTML = h + serverPanel(r.server); return;
+                }
+                // Overview
+                var o = '<div class="big">' + (r.uptimeSec != null ? uptime(r.uptimeSec) : '—') + '</div><p class="hint">awake</p>';
+                o += row('TV', r.tvPlaying ? 'playing ' + r.tvPlaying : 'off', null, r.tvPlaying ? 'ok' : '');
+                if (r.tvVolume) o += row('TV volume', r.tvVolume, parseInt(r.tvVolume, 10));
+                if (r.ip) o += row('Address', r.ip);
+                h += panel('Robot <small>' + pill(true, 'LIVE') + '</small>', o);
+                // System
+                var s = '';
+                var cores = r.cores || 4;
+                if (r.load) s += row('CPU load (' + cores + ' cores)', r.load[0].toFixed(2) + ' · ' + r.load[1].toFixed(2) + ' · ' + r.load[2].toFixed(2), r.load[0] / cores * 100, r.load[0] > cores * 0.9 ? 'warn' : '');
+                if (r.cpuMhz && r.cpuMhz.length) s += row('CPU speed', r.cpuMhz.join(' / ') + ' MHz');
+                if (r.memTotalMb) { var used = r.memTotalMb - (r.memFreeMb || 0); s += row('Memory', used + ' / ' + r.memTotalMb + ' MB', used / r.memTotalMb * 100, used / r.memTotalMb > 0.9 ? 'warn' : ''); }
+                (r.disks || []).forEach(function (d) { s += row('Disk ' + d.mount, d.usedPct + '% full', d.usedPct, d.usedPct > 90 ? 'warn' : ''); });
+                if (r.processes) s += row('Programs running', r.processes);
+                if (r.kernel) s += row('Linux', r.kernel);
+                h += panel('System', s);
+                // Temperatures
+                var t = '';
+                (r.temps || []).forEach(function (x) { t += row(nice(x.name), x.c.toFixed(1) + ' °C', x.c, x.c >= 70 ? 'warn' : ''); });
+                (r.fans || []).forEach(function (f) { t += row('Fan ' + f.name, f.rpm + ' rpm'); });
+                h += panel('Temperatures', t || '<p class="hint">No sensors found.</p>');
+                // Power
+                var p = '';
+                (r.power || []).forEach(function (b) {
                   var bits = [];
-                  if (p.status) bits.push(p.status);
-                  if (p.online != null && p.capacity == null) bits.push(p.online ? 'plugged in' : 'unplugged');
-                  h += row(p.name, bits.join(', ') || '—', p.capacity, p.capacity != null && p.capacity < 20);
-                  if (p.capacity != null) h += row('  charge', p.capacity + '%');
-                  if (p.voltage != null) h += row('  voltage', p.voltage.toFixed(2) + ' V');
-                  if (p.current != null) h += row('  current', p.current.toFixed(2) + ' A');
-                  if (p.temp != null) h += row('  temperature', p.temp.toFixed(1) + ' °C', null, p.temp >= 45);
-                  if (p.cycles != null) h += row('  charge cycles', p.cycles);
-                  if (p.health && p.health !== 'Good') h += row('  health', p.health, null, true);
+                  if (b.status) bits.push(b.status);
+                  if (b.online != null && b.capacity == null) bits.push(b.online ? 'plugged in' : 'unplugged');
+                  p += row(b.name, bits.join(', ') || '—', b.capacity, b.capacity != null && b.capacity < 20 ? 'warn' : '');
+                  if (b.capacity != null) p += row('  charge', b.capacity + '%');
+                  if (b.voltage != null) p += row('  voltage', b.voltage.toFixed(2) + ' V');
+                  if (b.current != null) p += row('  current', b.current.toFixed(2) + ' A');
+                  if (b.temp != null) p += row('  temperature', b.temp.toFixed(1) + ' °C', null, b.temp >= 45 ? 'warn' : '');
+                  if (b.cycles != null) p += row('  charge cycles', b.cycles);
+                  if (b.health && b.health !== 'Good') p += row('  health', b.health, null, 'bad');
                 });
-                box.innerHTML = h + '</div></div>';
+                h += panel('Power', p || '<p class="hint">No battery information found.</p>');
+                // Network
+                if (r.wifi) {
+                  var q = Math.max(0, Math.min(100, r.wifi.link / 70 * 100));
+                  h += panel('Wi-Fi', row('Signal quality', Math.round(q) + '%', q, q < 40 ? 'warn' : '') + row('Signal level', r.wifi.level + ' dBm') + row('Interface', r.wifi.iface));
+                }
+                h += serverPanel(r.server);
+                box.innerHTML = h;
               }
               function load() {
                 fetch(location.pathname.replace(/\/$/, '') + '/robot', { credentials: 'same-origin', cache: 'no-store' })
