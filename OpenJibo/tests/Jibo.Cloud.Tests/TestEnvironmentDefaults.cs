@@ -18,6 +18,7 @@ internal static class TestEnvironmentDefaults
         "OPENJIBO_HA_URL",
         "OPENJIBO_HA_TOKEN",
         "OPENJIBO_TV_URL",
+        "OPENJIBO_VISION_MODEL",
         // Off so the first answer in a test run isn't prefixed with "Good morning".
         "OPENJIBO_MORNING_HELLO"
     ];

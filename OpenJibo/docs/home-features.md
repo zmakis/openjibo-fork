@@ -19,6 +19,9 @@ the brain. Everything is opt-in or has a switch in `.env`. See `.env.example` fo
   service and send it to the AI. Set `OPENJIBO_JIBO_CAMERA_URL=http://<jibo-ip>:8486`.
 - The camera needs about 2 minutes to be ready after a robot or server restart.
 
+- Photo questions can use their own, faster model: `OPENJIBO_VISION_MODEL=claude-haiku-5-5`
+  (log: `Photo question: using ...`).
+
 ## Camera light (base light ring)
 - While Jibo describes a photo he just took (or learns a face), his base light ring glows
   white, like a recording light. It uses the yoga skill's LED-only animation:

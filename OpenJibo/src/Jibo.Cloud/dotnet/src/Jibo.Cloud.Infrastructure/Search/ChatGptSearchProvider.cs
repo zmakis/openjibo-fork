@@ -116,10 +116,16 @@ public sealed class ChatGptSearchProvider(
             // Claude call failed or was refused: fall through to the plain answer path.
         }
 
+        // Photo questions can use a faster model (OPENJIBO_VISION_MODEL, e.g. claude-haiku-5-5),
+        // since looking at a picture is the slowest kind of answer.
+        var answerModel = attachVision ? VisionModelOverride() ?? model : model;
+        if (attachVision && answerModel != model)
+            logger.LogInformation("Photo question: using {Model} for the picture.", answerModel);
+
         var result = await TryCompleteAsync(
             endpoint,
             request.BackendSpec.Credential,
-            model,
+            answerModel,
             query,
             visionPhoto,
             faces,
@@ -980,6 +986,13 @@ public sealed class ChatGptSearchProvider(
         uri.Host.Equals("api.anthropic.com", StringComparison.OrdinalIgnoreCase);
 
     // OPENJIBO_CLAUDE_BRAIN=false turns the Claude-first brain (skills tool + mood) off.
+    /// <summary>Model for photo questions (OPENJIBO_VISION_MODEL); null = the normal model.</summary>
+    internal static string? VisionModelOverride()
+    {
+        var value = Environment.GetEnvironmentVariable("OPENJIBO_VISION_MODEL")?.Trim();
+        return string.IsNullOrEmpty(value) || value.Equals("off", StringComparison.OrdinalIgnoreCase) ? null : value;
+    }
+
     private static bool IsClaudeBrainEnabled() =>
         !string.Equals(
             Environment.GetEnvironmentVariable("OPENJIBO_CLAUDE_BRAIN")?.Trim(),
