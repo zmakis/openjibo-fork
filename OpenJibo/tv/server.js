@@ -346,7 +346,7 @@ function setVolume(change) {
 // One SSH call reads Jibo's own Linux files: uptime, load, memory, every temperature sensor,
 // every battery/charger entry, disk use and the TV volume knob. Read only; nothing is changed.
 const ROBOT_PROBE = String.raw`echo "@up $(cat /proc/uptime)"; echo "@load $(cat /proc/loadavg)";
-grep -E '^(MemTotal|MemAvailable|MemFree):' /proc/meminfo | sed 's/^/@mem /';
+grep -E '^(MemTotal|MemAvailable|MemFree|Buffers|Cached):' /proc/meminfo | sed 's/^/@mem /';
 for z in /sys/class/thermal/thermal_zone*; do [ -r $z/temp ] && echo "@temp $(cat $z/type 2>/dev/null | tr ' ' _) $(cat $z/temp 2>/dev/null)"; done;
 for h in /sys/class/hwmon/hwmon*; do n=$(cat $h/name 2>/dev/null | tr ' ' _); for t in $h/temp*_input; do [ -r $t ] && echo "@temp $n $(cat $t)"; done; done;
 for p in /sys/class/power_supply/*; do [ -r $p/uevent ] && sed "s|^|@ps $(basename $p) |" $p/uevent; done;
@@ -372,7 +372,8 @@ function parseRobot(text) {
       const kb = +rest[1];
       if (rest[0] === "MemTotal:") data.memTotalMb = Math.round(kb / 1024);
       if (rest[0] === "MemAvailable:") data.memFreeMb = Math.round(kb / 1024);
-      if (rest[0] === "MemFree:" && data.memFreeMb == null) data.memFreeMb = Math.round(kb / 1024);
+      // Old kernels (Jibo runs 3.10) have no MemAvailable: free + buffers + cache is the usable memory.
+      if (rest[0] === "MemFree:" || rest[0] === "Buffers:" || rest[0] === "Cached:") data._memLooseKb = (data._memLooseKb || 0) + kb;
     } else if (tag === "@temp" && rest.length >= 2) {
       const c = celsius(rest[1]);
       if (c != null && c > -40 && c < 150) data.temps.push({ name: rest[0] || "sensor", c });
@@ -391,6 +392,22 @@ function parseRobot(text) {
       data.wifi = { iface: rest[0].replace(":", ""), link: parseFloat(rest[2]), level: parseFloat(rest[3]) };
     } else if (tag === "@ip") data.ip = (rest[0] || "").split("/")[0] || null;
     else if (tag === "@vol") data.tvVolume = (rest[0] || "").replace(/[\[\]]/g, "") || null;
+  }
+  if (data.memFreeMb == null && data._memLooseKb) data.memFreeMb = Math.round(data._memLooseKb / 1024);
+  delete data._memLooseKb;
+  // The same sensor shows up as a thermal zone and as a hwmon entry: keep one per name (the warmest).
+  // Unnamed sensors that repeat (e.g. six "iio_hwmon") become one row with their range.
+  const byName = new Map();
+  for (const t of data.temps) {
+    const key = t.name.toLowerCase();
+    (byName.get(key) || byName.set(key, []).get(key)).push(t);
+  }
+  data.temps = [];
+  for (const group of byName.values()) {
+    const max = Math.max(...group.map(t => t.c)), min = Math.min(...group.map(t => t.c));
+    const distinct = new Set(group.map(t => t.c)).size;
+    if (group.length > 2 && distinct > 1) data.temps.push({ name: group[0].name, c: max, min, count: group.length });
+    else data.temps.push({ name: group[0].name, c: max });
   }
   for (const [name, p] of Object.entries(ps)) {
     const num = (k, div) => p[k] != null && isFinite(+p[k]) ? Math.round(+p[k] / div * 100) / 100 : null;

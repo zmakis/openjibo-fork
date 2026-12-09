@@ -230,7 +230,7 @@ internal static class JiboSettingsPage
               .save { background: linear-gradient(180deg, #1aa3ff, #0b5fd6); color: #fff; border: 0; border-radius: 8px; padding: 9px 22px; font-weight: 700; letter-spacing: .08em; cursor: pointer; box-shadow: 0 0 14px rgba(26, 163, 255, .45); }
               main { max-width: 1400px; margin: 0 auto; padding: 22px 28px 60px; position: relative; }
               section { display: none; } section.active { display: block; }
-              .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 16px; }
+              .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 16px; align-items: start; }
               .wide { grid-column: 1 / -1; }
               .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px; box-shadow: 0 0 24px rgba(10, 60, 140, .18), inset 0 1px 0 rgba(255, 255, 255, .03); }
               .panel h3 { margin: 0 0 12px; font-size: .78rem; letter-spacing: .2em; text-transform: uppercase; color: var(--glow); display: flex; justify-content: space-between; align-items: center; }
@@ -391,7 +391,7 @@ internal static class JiboSettingsPage
                 // System
                 var s = '';
                 var cores = r.cores || 4;
-                if (r.load) s += row('CPU load (' + cores + ' cores)', r.load[0].toFixed(2) + ' · ' + r.load[1].toFixed(2) + ' · ' + r.load[2].toFixed(2), r.load[0] / cores * 100, r.load[0] > cores * 0.9 ? 'warn' : '');
+                if (r.load) s += row('CPU load (' + cores + ' cores, 1 · 5 · 15 min)', r.load[0].toFixed(2) + ' · ' + r.load[1].toFixed(2) + ' · ' + r.load[2].toFixed(2), r.load[0] / cores * 100, r.load[0] > cores * 0.9 ? 'warn' : '');
                 if (r.cpuMhz && r.cpuMhz.length) s += row('CPU speed', r.cpuMhz.join(' / ') + ' MHz');
                 if (r.memTotalMb) { var used = r.memTotalMb - (r.memFreeMb || 0); s += row('Memory', used + ' / ' + r.memTotalMb + ' MB', used / r.memTotalMb * 100, used / r.memTotalMb > 0.9 ? 'warn' : ''); }
                 (r.disks || []).forEach(function (d) { s += row('Disk ' + d.mount, d.usedPct + '% full', d.usedPct, d.usedPct > 90 ? 'warn' : ''); });
@@ -400,7 +400,11 @@ internal static class JiboSettingsPage
                 h += panel('System', s);
                 // Temperatures
                 var t = '';
-                (r.temps || []).forEach(function (x) { t += row(nice(x.name), x.c.toFixed(1) + ' °C', x.c, x.c >= 70 ? 'warn' : ''); });
+                (r.temps || []).forEach(function (x) {
+                  var label = x.count ? nice(x.name) + ' (' + x.count + ' sensors)' : nice(x.name);
+                  var value = x.count ? x.min.toFixed(1) + '–' + x.c.toFixed(1) + ' °C' : x.c.toFixed(1) + ' °C';
+                  t += row(label, value, x.c, x.c >= 70 ? 'warn' : '');
+                });
                 (r.fans || []).forEach(function (f) { t += row('Fan ' + f.name, f.rpm + ' rpm'); });
                 h += panel('Temperatures', t || '<p class="hint">No sensors found.</p>');
                 // Power
@@ -417,7 +421,7 @@ internal static class JiboSettingsPage
                   if (b.cycles != null) p += row('  charge cycles', b.cycles);
                   if (b.health && b.health !== 'Good') p += row('  health', b.health, null, 'bad');
                 });
-                h += panel('Power', p || '<p class="hint">No battery information found.</p>');
+                if (p) h += panel('Power', p);  // Jibo has no battery to report: no empty card
                 // Network
                 if (r.wifi) {
                   var q = Math.max(0, Math.min(100, r.wifi.link / 70 * 100));
