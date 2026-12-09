@@ -14,6 +14,7 @@ namespace Jibo.Cloud.Api.Hosting;
 internal static class JiboSettingsPage
 {
     private const string Path = "/jibo-settings";
+    private static readonly HttpClient RobotHttp = new() { Timeout = TimeSpan.FromSeconds(15) };
 
     internal static void MapJiboSettingsPage(this WebApplication app)
     {
@@ -22,6 +23,24 @@ internal static class JiboSettingsPage
             if (!Authorize(context, out var denied)) return denied;
             return Results.Content(Render(JiboSettings.Load(), saved: context.Request.Query.ContainsKey("saved")),
                 "text/html; charset=utf-8");
+        });
+
+        // Robot status panel: the TV helper reads Jibo's temperatures, battery, memory etc. over SSH.
+        app.MapGet(Path + "/robot", async (HttpContext context) =>
+        {
+            if (!Authorize(context, out var denied)) return denied;
+            var tv = Environment.GetEnvironmentVariable("OPENJIBO_TV_URL")?.Trim().TrimEnd('/');
+            if (string.IsNullOrEmpty(tv))
+                return Results.Json(new { online = false, error = "Set OPENJIBO_TV_URL (the TV helper reads the robot's status)." });
+            try
+            {
+                var json = await RobotHttp.GetStringAsync(tv + "/robot", context.RequestAborted);
+                return Results.Content(json, "application/json");
+            }
+            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
+            {
+                return Results.Json(new { online = false, error = "The TV helper did not answer." });
+            }
         });
 
         app.MapPost(Path, async (HttpContext context) =>
@@ -161,11 +180,21 @@ internal static class JiboSettingsPage
               .saved { background: #e5f6ea; color: #1d6b35; padding: 10px 14px; border-radius: 10px; margin: 12px 0; }
               .hint { color: #5d6476; font-size: .9rem; }
               .alias { margin: 6px 0 0 30px !important; width: calc(100% - 30px) !important; font-size: .9rem !important; padding: 5px 8px !important; }
+              .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; background: #c3c8d4; margin-left: 6px; vertical-align: middle; }
+              .dot.on { background: #2ea44f; } .dot.off { background: #d1453b; }
+              .rgrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 4px 20px; }
+              .rgrid h3 { font-size: .8rem; text-transform: uppercase; letter-spacing: .06em; color: #5d6476; margin: 6px 0; }
+              .rrow { display: flex; flex-wrap: wrap; justify-content: space-between; font-size: .88rem; padding: 3px 0; white-space: pre; }
+              .rrow b { font-weight: 600; } .rrow b.warn { color: #c4621b; }
+              .bar { flex-basis: 100%; height: 4px; background: #eef0f4; border-radius: 2px; margin-top: 3px; } .bar i { display: block; height: 100%; border-radius: 2px; }
               textarea { width: 100%; box-sizing: border-box; min-height: 110px; padding: 8px; border: 1px solid #d5d9e2; border-radius: 8px; font: .85rem monospace; }
             </style></head><body>
             <h1>Jibo settings</h1>
             <p class="hint">Changes apply from Jibo's next question. No restart needed.</p>
             {{(saved ? "<div class=\"saved\">Saved.</div>" : "")}}
+            <h2>Robot status <span id="rs-dot" class="dot"></span></h2>
+            <div class="card" id="rs"><p class="hint">Asking Jibo…</p></div>
+            <p class="hint" id="rs-when"></p>
             <form method="post">
               <h2>Greek newspapers</h2>
               <p class="hint">Say "Hey Jibo, read me the Greek news". He reads the headlines in English and shows the Greek ones on his face.</p>
@@ -193,6 +222,54 @@ internal static class JiboSettingsPage
               <div class="card"><input type="number" name="tvMaxMinutes" min="5" max="600" value="{{data.TvMaxMinutes}}"></div>
               <button type="submit">Save</button>
             </form>
+            <script>
+            (function () {
+              var box = document.getElementById('rs'), dot = document.getElementById('rs-dot'), when = document.getElementById('rs-when');
+              function esc(s) { return String(s).replace(/[&<>"]/g, function (c) { return '&#' + c.charCodeAt(0) + ';'; }); }
+              function row(label, value, pct, warn) {
+                var bar = pct == null ? '' : '<div class="bar"><i style="width:' + Math.max(0, Math.min(100, pct)) + '%;background:' + (warn ? '#d9822b' : '#2f6fed') + '"></i></div>';
+                return '<div class="rrow"><span>' + esc(label) + '</span><b' + (warn ? ' class="warn"' : '') + '>' + esc(value) + '</b>' + bar + '</div>';
+              }
+              function nice(n) { return n.replace(/[-_]?therm(al)?$/i, '').replace(/[_-]/g, ' ') || 'sensor'; }
+              function uptime(s) { var d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60); return (d ? d + ' d ' : '') + (d || h ? h + ' h ' : '') + m + ' min'; }
+              function render(r) {
+                dot.className = 'dot ' + (r.online ? 'on' : 'off');
+                if (!r.online) { box.innerHTML = '<p class="hint">Jibo is not answering. ' + esc(r.error || '') + '</p>'; return; }
+                var h = '<div class="rgrid"><div><h3>System</h3>';
+                if (r.uptimeSec != null) h += row('Awake for', uptime(r.uptimeSec));
+                if (r.load) h += row('CPU load (4 cores)', r.load[0].toFixed(2), r.load[0] / 4 * 100, r.load[0] > 3.5);
+                if (r.memTotalMb) { var used = r.memTotalMb - (r.memFreeMb || 0); h += row('Memory', used + ' / ' + r.memTotalMb + ' MB', used / r.memTotalMb * 100, used / r.memTotalMb > 0.9); }
+                (r.disks || []).forEach(function (d) { h += row('Disk ' + d.mount, d.usedPct + '% full', d.usedPct, d.usedPct > 90); });
+                if (r.tvVolume) h += row('TV volume', r.tvVolume);
+                h += row('TV', r.tvPlaying ? 'playing ' + r.tvPlaying : 'off');
+                h += '</div><div><h3>Temperatures</h3>';
+                if (!(r.temps || []).length) h += '<p class="hint">No sensors found.</p>';
+                (r.temps || []).forEach(function (t) { h += row(nice(t.name), t.c.toFixed(1) + ' °C', t.c, t.c >= 70); });
+                h += '</div><div><h3>Power</h3>';
+                if (!(r.power || []).length) h += '<p class="hint">No battery information found.</p>';
+                (r.power || []).forEach(function (p) {
+                  var bits = [];
+                  if (p.status) bits.push(p.status);
+                  if (p.online != null && p.capacity == null) bits.push(p.online ? 'plugged in' : 'unplugged');
+                  h += row(p.name, bits.join(', ') || '—', p.capacity, p.capacity != null && p.capacity < 20);
+                  if (p.capacity != null) h += row('  charge', p.capacity + '%');
+                  if (p.voltage != null) h += row('  voltage', p.voltage.toFixed(2) + ' V');
+                  if (p.current != null) h += row('  current', p.current.toFixed(2) + ' A');
+                  if (p.temp != null) h += row('  temperature', p.temp.toFixed(1) + ' °C', null, p.temp >= 45);
+                  if (p.cycles != null) h += row('  charge cycles', p.cycles);
+                  if (p.health && p.health !== 'Good') h += row('  health', p.health, null, true);
+                });
+                box.innerHTML = h + '</div></div>';
+              }
+              function load() {
+                fetch(location.pathname.replace(/\/$/, '') + '/robot', { credentials: 'same-origin', cache: 'no-store' })
+                  .then(function (r) { return r.json(); })
+                  .then(function (r) { render(r); when.textContent = 'Updated ' + new Date().toLocaleTimeString() + ' · refreshes every 15 seconds'; })
+                  .catch(function () { render({ online: false, error: 'Could not reach the server.' }); });
+              }
+              load(); setInterval(load, 15000);
+            })();
+            </script>
             </body></html>
             """;
     }

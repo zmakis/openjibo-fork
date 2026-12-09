@@ -101,6 +101,15 @@ the brain. Everything is opt-in or has a switch in `.env`. See `.env.example` fo
 - Setup: `OPENJIBO_TV_URL`, `OPENJIBO_JIBO_HOST`, `OPENJIBO_TV_SSH_KEY`, `OPENJIBO_TV_PUBLIC_BASE` in
   `.env` (see `.env.example`), then `docker compose --profile self-hosted up -d --build tv`.
 
+## Robot status (settings page)
+- The top of `http://<vm-ip>:8080/jibo-settings` shows Jibo's health, refreshed every 15 seconds:
+  how long he has been awake, CPU load, memory, disk, every temperature sensor, battery/charger
+  (charge, voltage, current, temperature, cycles), TV volume and whether TV is on.
+- The TV helper reads it with one read-only SSH call (same key as Jibo TV) and caches it for 10 s;
+  needs `OPENJIBO_TV_URL`, `OPENJIBO_JIBO_HOST` and `OPENJIBO_TV_SSH_KEY`. Values turn orange when
+  something runs hot (70 °C+, battery 45 °C+) or low (battery under 20%).
+- Motor angles/currents are not shown yet: they come from Jibo's body board, not from Linux files.
+
 ## Daily stats ("how was your day?")
 - Say "Hey Jibo, how was your day?", "show me your stats", "how many conversations did you have"
   or "how was your week". Jibo says the numbers and shows them as text on his face.

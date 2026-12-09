@@ -341,6 +341,76 @@ function setVolume(change) {
   });
 }
 
+// ---------- robot status (settings page) ----------
+
+// One SSH call reads Jibo's own Linux files: uptime, load, memory, every temperature sensor,
+// every battery/charger entry, disk use and the TV volume knob. Read only; nothing is changed.
+const ROBOT_PROBE = String.raw`echo "@up $(cat /proc/uptime)"; echo "@load $(cat /proc/loadavg)";
+grep -E '^(MemTotal|MemAvailable|MemFree):' /proc/meminfo | sed 's/^/@mem /';
+for z in /sys/class/thermal/thermal_zone*; do [ -r $z/temp ] && echo "@temp $(cat $z/type 2>/dev/null | tr ' ' _) $(cat $z/temp 2>/dev/null)"; done;
+for h in /sys/class/hwmon/hwmon*; do n=$(cat $h/name 2>/dev/null | tr ' ' _); for t in $h/temp*_input; do [ -r $t ] && echo "@temp $n $(cat $t)"; done; done;
+for p in /sys/class/power_supply/*; do [ -r $p/uevent ] && sed "s|^|@ps $(basename $p) |" $p/uevent; done;
+df -k / /var 2>/dev/null | sed 's/^/@df /';
+echo "@vol $(amixer -c 2 sget 'Media Out' 2>/dev/null | grep -o '\[[0-9]*%\]' | head -1)"`;
+
+let robotCache = null; // { at, data }
+
+function parseRobot(text) {
+  const data = { online: true, temps: [], power: [], disks: [], checkedAt: new Date().toISOString() };
+  const ps = {};
+  const celsius = v => { const n = +v; if (!isFinite(n)) return null; return Math.round((Math.abs(n) > 1000 ? n / 1000 : n) * 10) / 10; };
+  for (const line of text.split("\n")) {
+    const [tag, ...rest] = line.trim().split(/\s+/);
+    if (tag === "@up") data.uptimeSec = Math.round(+rest[0]) || null;
+    else if (tag === "@load") data.load = rest.slice(0, 3).map(Number);
+    else if (tag === "@mem") {
+      const kb = +rest[1];
+      if (rest[0] === "MemTotal:") data.memTotalMb = Math.round(kb / 1024);
+      if (rest[0] === "MemAvailable:") data.memFreeMb = Math.round(kb / 1024);
+      if (rest[0] === "MemFree:" && data.memFreeMb == null) data.memFreeMb = Math.round(kb / 1024);
+    } else if (tag === "@temp" && rest.length >= 2) {
+      const c = celsius(rest[1]);
+      if (c != null && c > -40 && c < 150) data.temps.push({ name: rest[0] || "sensor", c });
+    } else if (tag === "@ps" && rest.length >= 2) {
+      const eq = rest[1].indexOf("=");
+      if (eq > 0) (ps[rest[0]] = ps[rest[0]] || {})[rest[1].slice(0, eq).replace(/^POWER_SUPPLY_/, "")] = rest.slice(1).join(" ").slice(eq + 1);
+    } else if (tag === "@df" && rest.length >= 5 && /%$/.test(rest[3])) {
+      if (!data.disks.some(d => d.mount === rest[4])) data.disks.push({ mount: rest[4], usedPct: parseInt(rest[3], 10) });
+    } else if (tag === "@vol") data.tvVolume = (rest[0] || "").replace(/[\[\]]/g, "") || null;
+  }
+  for (const [name, p] of Object.entries(ps)) {
+    const num = (k, div) => p[k] != null && isFinite(+p[k]) ? Math.round(+p[k] / div * 100) / 100 : null;
+    data.power.push({
+      name, type: p.TYPE || null, status: p.STATUS || null, health: p.HEALTH || null,
+      online: p.ONLINE != null ? p.ONLINE === "1" : null,
+      capacity: num("CAPACITY", 1), voltage: num("VOLTAGE_NOW", 1e6), current: num("CURRENT_NOW", 1e6),
+      temp: num("TEMP", 10), cycles: num("CYCLE_COUNT", 1)
+    });
+  }
+  return data;
+}
+
+function readRobot() {
+  if (robotCache && Date.now() - robotCache.at < 10000) return Promise.resolve(robotCache.data);
+  return new Promise(resolve => {
+    if (!JIBO_HOST || !prepareKey()) return resolve({ online: false, error: "Jibo's address or SSH key is not set" });
+    const proc = spawn("ssh", ["-o", "ConnectTimeout=5", ...sshArgs(ROBOT_PROBE.replace(/\n/g, " "))],
+      { stdio: ["ignore", "pipe", "pipe"] });
+    let out = "", err = "";
+    const timer = setTimeout(() => proc.kill("SIGKILL"), 12000);
+    proc.stdout.on("data", d => { out += d; });
+    proc.stderr.on("data", d => { err = (err + d).slice(-300); });
+    proc.on("exit", () => {
+      clearTimeout(timer);
+      const data = out.includes("@up") ? parseRobot(out)
+        : { online: false, error: "Jibo did not answer (" + (err.trim().split("\n").pop() || "no reply") + ")" };
+      if (data.online) data.tvPlaying = current ? current.name : null;
+      robotCache = { at: Date.now(), data };
+      resolve(data);
+    });
+  });
+}
+
 // ---------- play / stop ----------
 
 async function play(name, sourceUrl, maxMinutes) {
@@ -473,6 +543,7 @@ http.createServer((req, res) => {
       // Instant answer for the API ("is TV on?"), without asking Jibo anything.
       if (url.pathname === "/playing")
         return send(res, 200, { playing: current ? current.name : null });
+      if (url.pathname === "/robot") return send(res, 200, await readRobot());
       if (url.pathname === "/status") {
         let player = null;
         try { player = current ? await evaluateOnFace(PLAYER_STATE_SCRIPT) : null; } catch (e) { player = { error: e.message }; }
