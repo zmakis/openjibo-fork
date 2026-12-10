@@ -27,6 +27,7 @@ public sealed class JiboSettingsPageTests
         Assert.Contains("id=\"tab-status\"", html);
         Assert.Contains("id=\"tab-tv\"", html);
         Assert.Contains("id=\"tab-news\"", html);
+        Assert.Contains("id=\"tab-house\"", html);
         Assert.Contains("data-tab=\"tv\"", html);
         Assert.Contains("Alpha", html);
         Assert.Contains("id=\"toast\"", html);

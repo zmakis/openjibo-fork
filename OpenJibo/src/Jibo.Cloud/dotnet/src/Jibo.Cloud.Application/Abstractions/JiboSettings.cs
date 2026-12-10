@@ -31,6 +31,8 @@ public sealed class JiboSettingsData
     public List<TvChannelSetting> TvChannels { get; set; } = new();
     /// <summary>Jibo TV switches itself off after this many minutes.</summary>
     public int TvMaxMinutes { get; set; } = 120;
+    /// <summary>Harmony activity (exact name from Home Assistant) -> other names Jibo may hear, comma separated.</summary>
+    public Dictionary<string, string> HarmonyAliases { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 }
 
 /// <summary>

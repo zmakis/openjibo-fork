@@ -53,6 +53,25 @@ internal static class JiboSettingsPage
             return Results.Content(robot.ToJsonString(), "application/json");
         });
 
+        // House tab: the Harmony hub's live activity list (read-only).
+        app.MapGet(Path + "/harmony", async (HttpContext context) =>
+        {
+            if (!Authorize(context, out var denied)) return denied;
+            return Results.Json(await JiboInteractionService.DescribeHarmonyAsync(context.RequestAborted));
+        });
+
+        // Taps on the activity squares on Jibo's face, forwarded by the TV helper. No password: each list on the
+        // screen gets a random one-time token that is only good for those activities, for 10 minutes.
+        app.MapPost("/harmony/tap", async (HttpContext context, ILoggerFactory loggers) =>
+        {
+            HarmonyTap? tap;
+            try { tap = await context.Request.ReadFromJsonAsync<HarmonyTap>(context.RequestAborted); }
+            catch (JsonException) { return Results.BadRequest(); }
+            var ok = await JiboInteractionService.HandleHarmonyTapAsync(tap?.Token, tap?.Pick,
+                loggers.CreateLogger("Harmony"), context.RequestAborted);
+            return ok ? Results.Ok() : Results.StatusCode(StatusCodes.Status409Conflict);
+        });
+
         app.MapPost(Path, async (HttpContext context) =>
         {
             if (!Authorize(context, out var denied)) return denied;
@@ -99,6 +118,20 @@ internal static class JiboSettingsPage
                     data.TvChannels.Add(channel);
             if (int.TryParse(form["tvMaxMinutes"], out var tvMinutes)) data.TvMaxMinutes = Math.Clamp(tvMinutes, 5, 600);
 
+            // House tab: only when the activity list actually loaded on the page (else the names would be wiped).
+            if (form["haLoaded"].ToString() == "1")
+            {
+                var harmonyAliases = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                for (var i = 0; form.ContainsKey($"haOpt{i}"); i++)
+                {
+                    var option = form[$"haOpt{i}"].ToString().Trim();
+                    var aliases = form[$"haAlias{i}"].ToString().Trim();
+                    if (option.Length > 0 && aliases.Length > 0) harmonyAliases[option] = aliases[..Math.Min(aliases.Length, 200)];
+                }
+
+                data.HarmonyAliases = harmonyAliases;
+            }
+
             return JiboSettings.Save(data)
                 ? Results.Redirect(Path + "?saved=1")
                 : Results.Content("Could not save the settings file.", "text/plain", statusCode: 500);
@@ -139,6 +172,8 @@ internal static class JiboSettingsPage
             ["morningHello"] = Environment.GetEnvironmentVariable("OPENJIBO_MORNING_HELLO")?.Trim().ToLowerInvariant() is not ("false" or "off")
         };
     }
+
+    private sealed record HarmonyTap(string? Token, string? Pick);
 
     private static bool Authorize(HttpContext context, out IResult denied)
     {
@@ -271,6 +306,7 @@ internal static class JiboSettingsPage
                 <a href="#status" data-tab="status">Status</a>
                 <a href="#tv" data-tab="tv">TV</a>
                 <a href="#news" data-tab="news">News</a>
+                <a href="#house" data-tab="house">House</a>
               </nav>
               <button type="submit" class="save">SAVE</button>
             </header>
@@ -322,13 +358,28 @@ internal static class JiboSettingsPage
                   </div>
                 </div>
               </section>
+              <section id="tab-house">
+                <div class="grid">
+                  <div class="panel wide" id="ha-box">
+                    <h3>Harmony activities</h3><p class="hint">Asking Home Assistant…</p>
+                  </div>
+                  <div class="panel">
+                    <h3>What to say</h3>
+                    <div class="rrow"><span>Start one</span><b>"turn on Rogers TV"</b></div>
+                    <div class="rrow"><span>Also</span><b>start · put on · switch to</b></div>
+                    <div class="rrow"><span>All off</span><b>"turn off the TV"</b></div>
+                    <div class="rrow"><span>Pick on his screen</span><b>"what can I watch?"</b></div>
+                    <p class="hint" style="margin-top:12px">While Jibo TV plays on his face, "turn off the TV" stops Jibo TV.</p>
+                  </div>
+                </div>
+              </section>
             </main>
             </form>
             {{(saved ? "<div class=\"toast\" id=\"toast\">✓ Saved. Applies from Jibo's next question.</div>" : "")}}
             <script>
             (function () {
               // ---- tabs ----
-              var tabs = ['status', 'tv', 'news'];
+              var tabs = ['status', 'tv', 'news', 'house'];
               function show(name) {
                 if (tabs.indexOf(name) < 0) name = 'status';
                 tabs.forEach(function (t) {
@@ -437,6 +488,31 @@ internal static class JiboSettingsPage
                   .catch(function () { render({ online: false, error: 'Could not reach the server.' }); });
               }
               load(); setInterval(load, 15000);
+
+              // ---- house (Harmony) ----
+              fetch(location.pathname.replace(/\/$/, '') + '/harmony', { credentials: 'same-origin', cache: 'no-store' })
+                .then(function (r) { return r.json(); })
+                .then(function (h) {
+                  var box = document.getElementById('ha-box');
+                  if (!h.configured) {
+                    box.innerHTML = '<h3>Harmony activities</h3><p class="hint">Not set up. Put the Harmony activity selector in .env, e.g. ' +
+                      '<b>OPENJIBO_HA_HARMONY=select.family_room_activities</b> (Home Assistant address and token are the house report ones).</p>';
+                    return;
+                  }
+                  var acts = h.activities || [];
+                  var html = '<h3>' + esc(h.room || 'Harmony') + ' <small>' + esc(h.entity) + ' · now: ' + esc(h.current || '?') +
+                    (h.fresh ? '' : ' · hub slow, showing the last list') + '</small></h3>';
+                  if (!acts.length) html += '<p class="hint">The Harmony hub isn\'t listing its activities right now. Reload in a minute.</p>';
+                  html += '<input type="hidden" name="haLoaded" value="' + (acts.length ? '1' : '0') + '"><div class="chgrid">';
+                  acts.forEach(function (a, i) {
+                    html += '<div class="ch"><label>' + esc(a.spoken) + (a.option === h.current ? ' <span class="pill on">ON</span>' : '') + '</label>' +
+                      '<input type="hidden" name="haOpt' + i + '" value="' + esc(a.option) + '">' +
+                      '<input type="text" name="haAlias' + i + '" value="' + esc(a.aliases || '') + '" placeholder="other names Jibo may hear">' +
+                      '<span class="url">already understood: ' + esc(a.heard.join(', ')) + '</span></div>';
+                  });
+                  box.innerHTML = html + '</div>';
+                })
+                .catch(function () { document.getElementById('ha-box').innerHTML = '<h3>Harmony activities</h3><p class="hint">Could not reach the server.</p>'; });
             })();
             </script>
             </body></html>

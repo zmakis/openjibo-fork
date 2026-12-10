@@ -67,6 +67,20 @@ the brain. Everything is opt-in or has a switch in `.env`. See `.env.example` fo
 - Set `OPENJIBO_HA_URL` (e.g. `http://<ha-ip>:8123`) and `OPENJIBO_HA_TOKEN` (a long-lived access
   token from your Home Assistant profile) in `.env`. Without them the phrases go to the AI as usual.
 
+## Harmony activities (Home Assistant)
+- "Hey Jibo, turn on Rogers TV" (also *start*, *put on*, *switch to*, *watch*, *listen to*): Jibo sets the
+  Harmony hub's activity selector in Home Assistant to that activity and says "Starting Rogers TV."
+- "Hey Jibo, turn off the TV" / "turn everything off": selects `power_off`. While Jibo TV plays on his face,
+  the same words stop Jibo TV instead.
+- "Hey Jibo, what can I watch?": he says the activities and shows them as squares on his face (needs the TV
+  helper); the current one is green, plus a Power off square. A tap starts it.
+- Set `OPENJIBO_HA_HARMONY=select.<your hub>_activities` (find it in Home Assistant, Developer tools → States).
+  Uses the house report's `OPENJIBO_HA_URL` / `OPENJIBO_HA_TOKEN`. Jibo changes only that one selector.
+- Only whole activity names are claimed ("turn on the kitchen light" is left alone). Built-in extra names:
+  cable/Rogers, satellite/Bell, Shield/Nvidia, movie/Blu-ray, jukebox, CD, tape/cassette; add your own on the
+  settings page, House tab. The activity list is read live (cached 60 s); if the hub loses its list, Jibo uses
+  the last good one. Log lines: `Harmony: start ...`, `Harmony: tapped ...`.
+
 ## Greek news + settings page
 - "Hey Jibo, read me the Greek news" / "Greek headlines": reads the ticked Greek newspapers' RSS
   feeds, the AI translates the headlines into English for Jibo's English voice, and the original

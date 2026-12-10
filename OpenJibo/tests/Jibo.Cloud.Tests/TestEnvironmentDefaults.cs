@@ -16,6 +16,7 @@ internal static class TestEnvironmentDefaults
         "OPENJIBO_HOME_LOCATION_NAME",
         "OPENJIBO_HOME_TIMEZONE",
         "OPENJIBO_HA_URL",
+        "OPENJIBO_HA_HARMONY",
         "OPENJIBO_HA_TOKEN",
         "OPENJIBO_TV_URL",
         "OPENJIBO_VISION_MODEL",

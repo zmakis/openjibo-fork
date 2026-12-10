@@ -48,6 +48,13 @@ public sealed partial class JiboInteractionService
                 perceived.SpeakerName ?? "-", string.Join(", ", perceived.PeoplePresentNames));
         RecordTalkForStats(turn);
 
+        // Harmony activities in the house ("turn on Rogers TV"): only whole activity names are claimed,
+        // so lights and Jibo TV keep their own phrases. "Turn off the TV" during Jibo TV stays with Jibo TV.
+        if (!string.Equals(messageType, "TRIGGER", StringComparison.OrdinalIgnoreCase) &&
+            !isSkillOwnedListen && IsHarmonyConfigured() &&
+            await TryBuildHarmonyDecisionAsync(lowered, cancellationToken) is { } harmonyDecision)
+            return harmonyDecision;
+
         // Jibo TV first: while TV plays, only TV commands are answered (the TV sound can wake him).
         if (!string.Equals(messageType, "TRIGGER", StringComparison.OrdinalIgnoreCase) &&
             !isSkillOwnedListen && IsJiboTvConfigured() &&

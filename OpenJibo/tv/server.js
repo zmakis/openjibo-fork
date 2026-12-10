@@ -26,6 +26,8 @@ const PUBLIC_BASE = (process.env.TV_PUBLIC_BASE || "").trim().replace(/\/+$/, ""
 const HEIGHT = +(process.env.TV_HEIGHT || 540);
 const BITRATE_K = +(process.env.TV_BITRATE_K || 1200);
 const DEFAULT_MAX_MIN = +(process.env.TV_MAX_MINUTES || 120);
+// Where the OpenJibo API answers on the docker network (taps on the Harmony activity squares go there).
+const API_BASE = (process.env.TV_API_BASE || "http://api:8080").trim().replace(/\/+$/, "");
 const TUNNEL_PORT = 9223;
 // "jibo" = TV sound goes straight to Jibo's media sound channel (aplay over SSH) and the picture plays
 // muted in Chrome (his old Chrome's own sound gets stuck after voice commands). "chrome" = Chrome plays it.
@@ -160,13 +162,20 @@ function playerScript(streamUrl, title) {
 }
 
 // Touch grid of channel squares. Tapping one asks this service (media port) to play it.
-function gridScript(names) {
+// Squares on Jibo's face. Default = the Jibo TV channel grid; opts are used for the Harmony activities.
+function gridScript(names, opts) {
+  opts = opts || {};
+  const title = opts.title || "Jibo TV";
+  const prefix = opts.prefix || "/tap/play/";
+  const extra = opts.extra || [];
+  const highlight = opts.highlight == null ? -1 : opts.highlight;
   return `(function(){
   var old=document.getElementById("jibotvgrid"); if(old){old.parentNode.removeChild(old);}
   var names=${JSON.stringify(names)}; var base=${JSON.stringify(PUBLIC_BASE)};
+  var prefix=${JSON.stringify(prefix)}; var extra=${JSON.stringify(extra)}; var hi=${JSON.stringify(highlight)};
   var g=document.createElement("div"); g.id="jibotvgrid";
   g.style.cssText="position:fixed;left:0;top:0;width:1280px;height:720px;z-index:99998;background:#0b1020;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:24px 0 40px 0;box-sizing:border-box;font-family:sans-serif";
-  var title=document.createElement("div"); title.textContent="Jibo TV";
+  var title=document.createElement("div"); title.textContent=${JSON.stringify(title)};
   title.style.cssText="color:#fff;font-size:40px;margin:0 0 18px 40px;font-weight:bold";
   g.appendChild(title);
   var shownAt=Date.now();
@@ -184,7 +193,8 @@ function gridScript(names) {
     t.addEventListener("click",function(e){ e.stopPropagation(); fire(); }, true);
     g.appendChild(t); };
   tile("\u2715 Close", "#7a2a2a", "/tap/close");
-  for(var i=0;i<names.length;i++){ tile(names[i], "#24345e", "/tap/play/"+i); }
+  for(var i=0;i<names.length;i++){ tile(names[i], i===hi ? "#1f7a4d" : "#24345e", prefix+i); }
+  for(var j=0;j<extra.length;j++){ tile(extra[j].text, extra[j].color, extra[j].path); }
   document.body.appendChild(g);
   return "grid";
 })()`;
@@ -199,6 +209,34 @@ async function showGrid() {
   if (gridTimer) clearTimeout(gridTimer);
   // Close an untouched grid after 2 minutes.
   gridTimer = setTimeout(() => { if (!current) hideGrid().catch(() => {}); }, 120000);
+}
+
+// Harmony activities sent by the API ("what can I watch?"): names, tap token, current one.
+let activityGrid = null;
+
+async function showActivityGrid() {
+  if (!PUBLIC_BASE) throw new Error("TV_PUBLIC_BASE is not set");
+  await evaluateOnFace(gridScript(activityGrid.items, {
+    title: activityGrid.title, prefix: "/tap/act/", highlight: activityGrid.current,
+    extra: [{ text: "\u23FB Power off", color: "#5a3a1a", path: "/tap/act/off" }]
+  }));
+  if (gridTimer) clearTimeout(gridTimer);
+  gridTimer = setTimeout(() => { if (!current) hideGrid().catch(() => {}); }, 120000);
+}
+
+// A tap on an activity square: the API checks the token and starts the activity in Home Assistant.
+function sendActivityTap(pick) {
+  return new Promise(resolve => {
+    const body = JSON.stringify({ token: activityGrid ? activityGrid.token : "", pick: String(pick) });
+    const target = new URL(API_BASE + "/harmony/tap");
+    const req = http.request({ hostname: target.hostname, port: target.port || 80, path: target.pathname, method: "POST",
+      headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) }, timeout: 8000 }, res => {
+      res.resume(); log(`activity tap ${pick} -> ${res.statusCode}`); resolve(res.statusCode === 200);
+    });
+    req.on("error", e => { log("activity tap failed:", e.message); resolve(false); });
+    req.on("timeout", () => req.destroy());
+    req.end(body);
+  });
 }
 
 async function hideGrid() {
@@ -514,10 +552,16 @@ http.createServer((req, res) => {
         if (gridTimer) { clearTimeout(gridTimer); gridTimer = null; }
         const c = gridChannels[+pick[1]];
         await play(c.name, c.url, gridMaxMinutes);
+      } else if (/^act\/(\d+|off)$/.test(tap) && activityGrid) {
+        if (gridTimer) { clearTimeout(gridTimer); gridTimer = null; }
+        await hideGrid();
+        await sendActivityTap(tap.slice(4));
+        activityGrid = null;
       } else if (tap === "back") {
         await stop("tapped");
         if (gridChannels.length) await showGrid();
       } else if (tap === "close") {
+        if (activityGrid) { activityGrid = null; await hideGrid(); return; }
         await stop("closed");
         await hideGrid();
       }
@@ -556,9 +600,19 @@ http.createServer((req, res) => {
           .filter(c => c && c.name && /^https?:\/\//i.test(c.url || ""))
           .map(c => ({ name: String(c.name).slice(0, 40), url: c.url }));
         gridMaxMinutes = +maxMinutes || 0;
+        activityGrid = null;
         await stop("opening the channel grid");
         await showGrid();
         return send(res, 200, { status: "grid", channels: gridChannels.length });
+      }
+      if (req.method === "POST" && url.pathname === "/activities") {
+        const { title, items, current: cur, token } = JSON.parse(body || "{}");
+        const names = (Array.isArray(items) ? items : []).map(x => String(x).slice(0, 40)).filter(Boolean).slice(0, 24);
+        if (!names.length || !token) return send(res, 400, { error: "items and token required" });
+        await stop("opening the activity list");
+        activityGrid = { title: String(title || "Family Room").slice(0, 40), items: names, current: Number.isInteger(cur) ? cur : -1, token: String(token) };
+        await showActivityGrid();
+        return send(res, 200, { status: "activities", items: names.length });
       }
       if (req.method === "POST" && url.pathname === "/volume") {
         const { change } = JSON.parse(body || "{}");

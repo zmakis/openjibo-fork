@@ -140,6 +140,7 @@ services:
       # jibo = sound straight to Jibo's media channel (default); chrome = his Chrome plays it.
       TV_SOUND: ${OPENJIBO_TV_SOUND:-jibo}
       TV_SOUND_OFFSET_MS: ${OPENJIBO_TV_SOUND_OFFSET_MS:-0}
+      TV_API_BASE: ${OPENJIBO_TV_API_BASE:-http://api:8080}
     ports:
       - "8091:8091"
     volumes:
