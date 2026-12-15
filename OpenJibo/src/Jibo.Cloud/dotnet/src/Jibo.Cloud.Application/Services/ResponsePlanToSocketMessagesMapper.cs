@@ -980,6 +980,11 @@ public sealed class ResponsePlanToSocketMessagesMapper
         if (skillPayload is null && IsHouseholdListFollowUpIntent(plan.IntentName ?? string.Empty))
             skillPayload = BuildHouseholdListFollowUpPayload();
 
+        // Follow-up listening: end an ordinary Claude answer as a question so the robot reopens its mic.
+        if (FollowUpListening.IsEnabled() && FollowUpListening.EndsAsPrompt(plan.IntentName) &&
+            ReadPayloadStringArray(skillPayload, "listen_contexts").Count == 0)
+            skillPayload = FollowUpListening.AsConversationPrompt(skillPayload);
+
         if (string.Equals(ReadPayloadString(skillPayload, "cloudResponseMode"), "completion_only",
                 StringComparison.OrdinalIgnoreCase))
             return BuildCompletionOnlySkillPayload(

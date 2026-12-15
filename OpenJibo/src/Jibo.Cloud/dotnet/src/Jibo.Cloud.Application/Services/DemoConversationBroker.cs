@@ -8,9 +8,9 @@ public sealed class DemoConversationBroker(JiboInteractionService interactionSer
     {
         var decision = await interactionService.BuildDecisionAsync(turn, cancellationToken);
         var followUpTimeout = FollowUpListening.Window;
-        var keepMicOpen = FollowUpListening.IsEnabled() &&
-                          !string.IsNullOrWhiteSpace(decision.ReplyText) &&
-                          ShouldKeepMicOpen(decision.IntentName);
+        // Cloud-side follow-up state is Jibo's original behaviour and does not depend on OPENJIBO_FOLLOW_UP_LISTEN;
+        // that setting only controls the robot-visible follow-up (answers that end as a prompt).
+        var keepMicOpen = ShouldKeepMicOpen(decision.IntentName);
 
         var plan = new ResponsePlan
         {
@@ -115,6 +115,9 @@ public sealed class DemoConversationBroker(JiboInteractionService interactionSer
             "photobooth" => false,
             "news" => false,
             "trigger_ignored" => false,
+            "knowledge_search_unavailable" => false,
+            "knowledge_search_not_found" => false,
+            "not_understood" => false,
             "jibo_tv" => false,
             "tv_ignored" => false,
             "harmony_activity" => false,

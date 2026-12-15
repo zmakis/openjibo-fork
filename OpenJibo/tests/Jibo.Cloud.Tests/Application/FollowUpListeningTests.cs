@@ -1,4 +1,6 @@
+using System.Text.Json;
 using Jibo.Cloud.Application.Abstractions;
+using Jibo.Cloud.Domain.Models;
 using Jibo.Cloud.Application.Services;
 using Jibo.Cloud.Infrastructure.Content;
 using Jibo.Cloud.Infrastructure.Persistence;
@@ -25,17 +27,29 @@ public sealed class FollowUpListeningTests : IDisposable
     }
 
     [Fact]
-    public void DefaultsToOnWithASixSecondWindow()
+    public void DefaultsToOff_WithASixSecondWindow()
     {
-        Assert.True(FollowUpListening.IsEnabled());
+        Assert.False(FollowUpListening.IsEnabled());
         Assert.Equal(TimeSpan.FromSeconds(6), FollowUpListening.Window);
+    }
+
+    [Theory]
+    [InlineData("true")]
+    [InlineData("on")]
+    [InlineData("1")]
+    public void CanBeTurnedOn(string value)
+    {
+        Environment.SetEnvironmentVariable(EnabledVar, value);
+        Assert.True(FollowUpListening.IsEnabled());
     }
 
     [Theory]
     [InlineData("false")]
     [InlineData("off")]
     [InlineData("0")]
-    public void CanBeTurnedOff(string value)
+    [InlineData("")]
+    [InlineData("maybe")]
+    public void StaysOffForAnythingElse(string value)
     {
         Environment.SetEnvironmentVariable(EnabledVar, value);
         Assert.False(FollowUpListening.IsEnabled());
@@ -68,7 +82,7 @@ public sealed class FollowUpListeningTests : IDisposable
     }
 
     [Fact]
-    public async Task Broker_ReopensTheMicAfterAReply_AndStaysInWakeWordModeWhenOff()
+    public async Task Broker_CloudSideFollowUpState_DoesNotDependOnTheSetting()
     {
         var broker = new DemoConversationBroker(new JiboInteractionService(
             new JiboExperienceContentCache(new InMemoryJiboExperienceContentRepository()),
@@ -79,15 +93,14 @@ public sealed class FollowUpListeningTests : IDisposable
             RawTranscript = "hello", NormalizedTranscript = "hello"
         };
 
-        var on = await broker.HandleTurnAsync(Turn());
-        Assert.True(on.FollowUp.KeepMicOpen);
-        Assert.Equal(TimeSpan.FromSeconds(6), on.FollowUp.Timeout);
-        Assert.Contains(on.Actions, action => action is ListenAction { Mode: "follow-up" });
-
-        Environment.SetEnvironmentVariable(EnabledVar, "false");
-        var off = await broker.HandleTurnAsync(Turn());
-        Assert.False(off.FollowUp.KeepMicOpen);
-        Assert.DoesNotContain(off.Actions, action => action is ListenAction);
+        foreach (var setting in new string?[] { null, "true", "false" })
+        {
+            Environment.SetEnvironmentVariable(EnabledVar, setting);
+            var plan = await broker.HandleTurnAsync(Turn());
+            Assert.True(plan.FollowUp.KeepMicOpen);
+            Assert.Equal(TimeSpan.FromSeconds(6), plan.FollowUp.Timeout);
+            Assert.Contains(plan.Actions, action => action is ListenAction { Mode: "follow-up" });
+        }
     }
 
     [Theory]
@@ -101,10 +114,155 @@ public sealed class FollowUpListeningTests : IDisposable
         Assert.False(DemoConversationBroker.ShouldKeepMicOpen(intent));
     }
 
+    [Theory]
+    [InlineData("knowledge_search_unavailable")]
+    [InlineData("knowledge_search_not_found")]
+    [InlineData("not_understood")]
+    public void FailureReplies_DoNotReopenTheMic(string intent)
+    {
+        Assert.False(DemoConversationBroker.ShouldKeepMicOpen(intent));
+    }
+
+    private static JsonElement? ListenBlockOf(string intent, out string mimType, out string subCategory)
+    {
+        var plan = new ResponsePlan
+        {
+            SessionId = "s",
+            IntentName = intent,
+            Actions =
+            {
+                new SpeakAction { Sequence = 0, Text = "The capital of France is Paris.", Voice = "griffin" },
+                new InvokeNativeSkillAction
+                {
+                    Sequence = 1, SkillName = "chitchat-skill",
+                    Payload = new Dictionary<string, object?> { ["esml"] = "<speak>Paris.</speak>" }
+                }
+            }
+        };
+        var turn = new TurnContext { Attributes = new Dictionary<string, object?> { ["transID"] = "t-follow" } };
+        var replies = ResponsePlanToSocketMessagesMapper.Map(plan, turn, new CloudSession(), true);
+        var action = replies.Select(reply => JsonDocument.Parse(reply.Text!).RootElement)
+            .First(root => root.GetProperty("type").GetString() == "SKILL_ACTION");
+        var config = action.GetProperty("data").GetProperty("action").GetProperty("config")
+            .GetProperty("jcp").GetProperty("config");
+        var meta = config.GetProperty("play").GetProperty("meta");
+        mimType = meta.GetProperty("mim_type").GetString()!;
+        subCategory = meta.GetProperty("prompt_sub_category").GetString()!;
+        return config.TryGetProperty("listen", out var listen) ? listen.Clone() : null;
+    }
+
+    [Fact]
+    public void ClaudeAnswer_EndsAsAPrompt_SoTheRobotListensAgain()
+    {
+        Environment.SetEnvironmentVariable(EnabledVar, "true");
+        var listen = ListenBlockOf("knowledge_search", out var mimType, out var sub);
+        Assert.Equal("question", mimType);
+        Assert.Equal("Q", sub);
+        Assert.NotNull(listen);
+        Assert.Equal("LISTEN", listen!.Value.GetProperty("type").GetString());
+        Assert.Equal(FollowUpListening.ListenContext, listen.Value.GetProperty("contexts")[0].GetString());
+    }
+
+    [Fact]
+    public void ClaudeAnswer_StaysAnAnnouncement_WhenFollowUpIsOff()
+    {
+        Environment.SetEnvironmentVariable(EnabledVar, null);
+        var listen = ListenBlockOf("knowledge_search", out var mimType, out var sub);
+        Assert.Equal("announcement", mimType);
+        Assert.Equal("AN", sub);
+        Assert.Null(listen);
+    }
+
+    [Theory]
+    [InlineData("knowledge_search_unavailable")]
+    [InlineData("knowledge_search_not_found")]
+    [InlineData("not_understood")]
+    public void FailureAnswers_StayAnnouncements(string intent)
+    {
+        Environment.SetEnvironmentVariable(EnabledVar, "true");
+        Assert.Null(ListenBlockOf(intent, out var mimType, out _));
+        Assert.Equal("announcement", mimType);
+    }
+
     [Fact]
     public void OrdinaryChatReplies_StillReopenTheMic()
     {
         Assert.True(DemoConversationBroker.ShouldKeepMicOpen("chitchat"));
+    }
+
+    [Fact]
+    public void FollowUpListen_IsRecognisedByContext_OrByARecentPromptOnANonHotphraseListen()
+    {
+        var session = new CloudSession();
+        Assert.False(FollowUpListening.IsFollowUpListen([], hotphrase: false, session));
+        Assert.True(FollowUpListening.IsFollowUpListen(["follow-up"], hotphrase: false, session));
+
+        FollowUpListening.MarkPromptSent(session, true);
+        Assert.True(FollowUpListening.IsFollowUpListen([], hotphrase: false, session));
+        Assert.False(FollowUpListening.IsFollowUpListen(["launch"], hotphrase: true, session)); // "Hey Jibo" is never a follow-up
+
+        FollowUpListening.MarkPromptSent(session, false);
+        Assert.False(FollowUpListening.IsFollowUpListen([], hotphrase: false, session));
+    }
+
+    [Theory]
+    [InlineData("mm hmm", true)]
+    [InlineData("Hmm.", true)]
+    [InlineData("uh huh", true)]
+    [InlineData("France", false)]
+    [InlineData("yes", false)]
+    public void Fillers_AreNotConversation(string heard, bool expected)
+    {
+        Assert.Equal(expected, FollowUpListening.IsFiller(heard));
+    }
+
+    private static async Task<List<string>> PublishPreludeAsync(bool followUpListen)
+    {
+        var session = new CloudSession();
+        session.TurnState.TransId = "t-prelude";
+        session.TurnState.IsFollowUpListen = followUpListen;
+        var turn = new TurnContext { Attributes = new Dictionary<string, object?> { ["transID"] = "t-prelude" } };
+        var sent = new List<string>();
+        using (AmbientTurnProgressPublisher.Begin((reply, _) =>
+               {
+                   sent.Add(reply.Text!);
+                   return Task.CompletedTask;
+               }))
+        {
+            AmbientTurnProgressPublisher.BindTurn(turn, session);
+            await new AmbientTurnProgressPublisher().PublishSearchThinkingPreludeAsync();
+        }
+
+        return sent;
+    }
+
+    [Fact]
+    public async Task SearchPrelude_IsSentForHotphraseTurns_ButNotForFollowUpListens()
+    {
+        Assert.NotEmpty(await PublishPreludeAsync(followUpListen: false));
+        // The follow-up's final reply carries the EOS itself (see FollowUpReplyEosTests).
+        Assert.Empty(await PublishPreludeAsync(followUpListen: true));
+    }
+
+    [Fact]
+    public void FollowUpAnswer_WithoutAPrelude_CarriesLeadingEosAndListenBeforeTheSkillAction()
+    {
+        var plan = new ResponsePlan
+        {
+            SessionId = "s",
+            IntentName = "knowledge_search",
+            Actions =
+            {
+                new SpeakAction { Sequence = 0, Text = "The capital of Germany is Berlin.", Voice = "griffin" },
+                new InvokeNativeSkillAction { Sequence = 1, SkillName = "chitchat-skill" }
+            }
+        };
+        var turn = new TurnContext { Attributes = new Dictionary<string, object?> { ["transID"] = "t-follow" } };
+        var types = ResponsePlanToSocketMessagesMapper.Map(plan, turn, new CloudSession(), true)
+            .Select(reply => JsonDocument.Parse(reply.Text!).RootElement.GetProperty("type").GetString())
+            .ToArray();
+
+        Assert.Equal(["EOS", "LISTEN", "SKILL_ACTION"], types);
     }
 
     private sealed class LastItemRandomizer : IJiboRandomizer

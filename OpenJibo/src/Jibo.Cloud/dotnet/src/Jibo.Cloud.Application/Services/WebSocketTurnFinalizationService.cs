@@ -393,7 +393,9 @@ public sealed class WebSocketTurnFinalizationService(
                     turnState.TransId,
                     ignoreLateAudio,
                     ignoreAudioWithoutListen);
-                return [];
+                return ignoreAudioWithoutListen && !ignoreLateAudio && FollowUpListening.IsEnabled()
+                    ? CloseStaleListenStream(session)
+                    : [];
             }
 
             var incomingBytes = envelope.Binary?.Length ?? 0;
@@ -838,10 +840,13 @@ public sealed class WebSocketTurnFinalizationService(
         session.TurnState.AwaitingTurnCompletion = true;
         session.TurnState.ListenOpenedUtc ??= DateTimeOffset.UtcNow;
         UpdateGlsmPhaseMarker(session);
-        logger.LogDebug("Listen setup exit session={SessionId} transId={TransId} awaiting={Awaiting}",
+        logger.LogDebug(
+            "Listen setup exit session={SessionId} transId={TransId} awaiting={Awaiting} followUpListen={FollowUpListen} rules={Rules}",
             session.SessionId,
             session.TurnState.TransId,
-            session.TurnState.AwaitingTurnCompletion);
+            session.TurnState.AwaitingTurnCompletion,
+            session.TurnState.IsFollowUpListen,
+            string.Join(",", session.TurnState.ListenRules));
         return [];
     }
 
@@ -1206,6 +1211,10 @@ public sealed class WebSocketTurnFinalizationService(
                 turnState.HotphraseEmptyTurnCount = 0;
             }
 
+            if (isListenMessage)
+                turnState.IsFollowUpListen = FollowUpListening.IsFollowUpListen(
+                    turnState.ListenRules, turnState.ListenHotphrase, session);
+
             if (data.TryGetProperty("intent", out var intent) && intent.ValueKind == JsonValueKind.String)
                 session.LastIntent = intent.GetString();
 
@@ -1288,6 +1297,9 @@ public sealed class WebSocketTurnFinalizationService(
         turnState.ListenRules = [];
         turnState.ListenAsrHints = [];
         turnState.AutoFinalizeBlockedUntilUtc = null;
+        turnState.IsFollowUpListen = false;
+        turnState.StaleStreamSinceUtc = null;
+        turnState.StaleStreamClosedTransId = null;
     }
 
     private bool ShouldFireAndForgetHomeAssistantCommand(TurnContext turn, string intentName)
@@ -1673,9 +1685,7 @@ public sealed class WebSocketTurnFinalizationService(
                                 ["bufferedAudioChunks"] = turnState.BufferedAudioChunkCount,
                                 ["lastSttError"] = turnState.LastSttError
                             }), cancellationToken);
-                        var fallbackReplies = ResponsePlanToSocketMessagesMapper
-                            .MapFallback(turnState.TransId ?? session.LastTransId ?? string.Empty,
-                                turnState.ListenRules)
+                        var fallbackReplies = MapFallbackOrQuietClose(session, turnState)
                             .Select(map => new WebSocketReply { Text = map.Text, DelayMs = map.DelayMs })
                             .ToArray();
                         ResetBufferedAudio(session);
@@ -1706,9 +1716,7 @@ public sealed class WebSocketTurnFinalizationService(
                         session.LastTranscript = string.Empty;
                         session.LastIntent = "heyJibo";
                         session.LastListenType = "fallback";
-                        var fallbackReplies = ResponsePlanToSocketMessagesMapper
-                            .MapFallback(turnState.TransId ?? session.LastTransId ?? string.Empty,
-                                turnState.ListenRules)
+                        var fallbackReplies = MapFallbackOrQuietClose(session, turnState)
                             .Select(map => new WebSocketReply { Text = map.Text, DelayMs = map.DelayMs })
                             .ToArray();
                         ResetBufferedAudio(session);
@@ -2033,6 +2041,8 @@ public sealed class WebSocketTurnFinalizationService(
                 }
             }
 
+            FollowUpListening.MarkPromptSent(session,
+                FollowUpListening.IsEnabled() && FollowUpListening.EndsAsPrompt(plan.IntentName));
             session.Metadata[FollowUpListening.LastReplyMetadataKey] = string.Join(" ",
                 plan.Actions.OfType<SpeakAction>().OrderBy(action => action.Sequence).Select(action => action.Text));
             session.FollowUpExpiresUtc = plan.FollowUp.KeepMicOpen
@@ -2616,6 +2626,7 @@ public sealed class WebSocketTurnFinalizationService(
 
     private static TimeSpan ResolveAutoFinalizeSilenceWindow(WebSocketTurnState turnState)
     {
+        if (turnState.IsFollowUpListen) return FollowUpListening.SilenceWindow;
         return turnState.ListenHotphrase && IsHotphraseLaunchListen(turnState) && HasOggOpusFrames(turnState)
             ? AutoFinalizeHotphraseOggArrivalGap
             : AutoFinalizeSilenceWindow;
@@ -2623,6 +2634,7 @@ public sealed class WebSocketTurnFinalizationService(
 
     private static TimeSpan ResolveAutoFinalizeContentSilenceWindow(WebSocketTurnState turnState)
     {
+        if (turnState.IsFollowUpListen) return FollowUpListening.SilenceWindow;
         if (!turnState.ListenHotphrase || !turnState.ListenRules.Any(static rule =>
                 string.Equals(rule, "launch", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(rule, "globals/global_commands_launch", StringComparison.OrdinalIgnoreCase)))
@@ -2934,6 +2946,9 @@ public sealed class WebSocketTurnFinalizationService(
                 string.Equals(rule, "word-of-the-day/puzzle", StringComparison.OrdinalIgnoreCase))) return true;
 
         if (SkillListenOwnership.IsSkillOwnedListen(turn) && IsYesNoReplyTranscript(transcript)) return true;
+
+        // A follow-up reply can be a single word ("France"); only fillers ("mm hmm") are noise there.
+        if (ReadBoolAttribute(turn, "followUpListen")) return !FollowUpListening.IsFiller(transcript);
 
         if (IsLowSignalSingleTokenTranscript(transcript)) return false;
 
@@ -4165,6 +4180,52 @@ public sealed class WebSocketTurnFinalizationService(
 
         var tokens = preferenceTail.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         return tokens.Length >= 2;
+    }
+
+    // A follow-up that produced nothing usable closes quietly; "I heard you." is only for hotphrase turns.
+    private static IReadOnlyList<ResponsePlanToSocketMessagesMapper.SocketReplyPlan> MapFallbackOrQuietClose(
+        CloudSession session, WebSocketTurnState turnState)
+    {
+        var transId = turnState.TransId ?? session.LastTransId ?? string.Empty;
+        return turnState.IsFollowUpListen
+            ? ResponsePlanToSocketMessagesMapper.MapNoInput(transId, turnState.ListenRules)
+            : ResponsePlanToSocketMessagesMapper.MapFallback(transId, turnState.ListenRules);
+    }
+
+    /// <summary>
+    /// Safety net: the robot keeps streaming audio on a transID we already finished, so its listen is still open
+    /// and a fresh "Hey Jibo" cannot start. After a while send one EOS for that transID and log it once.
+    /// </summary>
+    private IReadOnlyList<WebSocketReply> CloseStaleListenStream(CloudSession session)
+    {
+        var turnState = session.TurnState;
+        var now = DateTimeOffset.UtcNow;
+        turnState.StaleStreamSinceUtc ??= now;
+        if (string.IsNullOrWhiteSpace(turnState.TransId) ||
+            now - turnState.StaleStreamSinceUtc.Value < FollowUpListening.StaleStreamLimit ||
+            string.Equals(turnState.StaleStreamClosedTransId, turnState.TransId, StringComparison.Ordinal))
+            return [];
+
+        turnState.StaleStreamClosedTransId = turnState.TransId;
+        logger.LogWarning(
+            "Robot kept streaming audio on finished listen session={SessionId} transId={TransId} for {Seconds}s; closing it with EOS",
+            session.SessionId,
+            turnState.TransId,
+            (int)(now - turnState.StaleStreamSinceUtc.Value).TotalSeconds);
+        return
+        [
+            new WebSocketReply
+            {
+                Text = JsonSerializer.Serialize(new
+                {
+                    type = "EOS",
+                    ts = now.ToUnixTimeMilliseconds(),
+                    msgID = CloudMessageIdFactory.CreateHubMessageId(),
+                    transID = turnState.TransId,
+                    data = new { }
+                })
+            }
+        ];
     }
 
     private static void ClearListenTracking(WebSocketTurnState turnState)

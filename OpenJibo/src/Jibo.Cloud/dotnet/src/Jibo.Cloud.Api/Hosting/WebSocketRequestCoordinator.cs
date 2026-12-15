@@ -346,7 +346,7 @@ internal sealed class WebSocketRequestCoordinator(
             await sendGate.WaitAsync(cancellation);
             try
             {
-                await SendRepliesAsync(socket, replies, kind, transportMetrics, cancellation, GuardLeaseAsync);
+                await SendRepliesAsync(socket, replies, kind, transportMetrics, cancellation, GuardLeaseAsync, logger);
             }
             finally
             {
@@ -796,7 +796,8 @@ internal sealed class WebSocketRequestCoordinator(
         string socketKind,
         ITransportMetrics transportMetrics,
         CancellationToken cancellationToken,
-        Func<CancellationToken, Task>? beforeSend = null)
+        Func<CancellationToken, Task>? beforeSend = null,
+        ILogger? logger = null)
     {
         foreach (var reply in replies)
         {
@@ -806,8 +807,10 @@ internal sealed class WebSocketRequestCoordinator(
             if (beforeSend is not null) await beforeSend(cancellationToken);
             var payload = Encoding.UTF8.GetBytes(reply.Text);
             await socket.SendAsync(payload, WebSocketMessageType.Text, true, cancellationToken);
-            transportMetrics.WebSocketMessage("out", socketKind, "text-json",
-                SocketMessageTypeReader.Read(reply.Text), payload.Length);
+            var outboundType = SocketMessageTypeReader.Read(reply.Text);
+            transportMetrics.WebSocketMessage("out", socketKind, "text-json", outboundType, payload.Length);
+            logger?.LogDebug("WebSocket outbound type={Type} transId={TransId} kind={Kind}",
+                outboundType, SocketMessageTypeReader.ReadTransId(reply.Text), socketKind);
         }
     }
 

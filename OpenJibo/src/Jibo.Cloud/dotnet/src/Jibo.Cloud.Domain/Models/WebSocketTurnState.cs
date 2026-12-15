@@ -45,6 +45,12 @@ public sealed class WebSocketTurnState
     public IReadOnlyList<string> ListenRules { get; set; } = [];
     public IReadOnlyList<string> ListenAsrHints { get; set; } = [];
 
+    /// <summary>True when this listen is the reopened mic after a Claude answer (no "Hey Jibo").</summary>
+    public bool IsFollowUpListen { get; set; }
+    /// <summary>First time audio was dropped on this finished transID (safety net for a listen left open).</summary>
+    public DateTimeOffset? StaleStreamSinceUtc { get; set; }
+    public string? StaleStreamClosedTransId { get; set; }
+
     public bool IsFinalizing => Volatile.Read(ref _finalizationInProgress) != 0;
 
     public bool TryBeginFinalization()

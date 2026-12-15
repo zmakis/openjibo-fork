@@ -20,4 +20,22 @@ internal static class SocketMessageTypeReader
             return "TEXT";
         }
     }
+
+    internal static string ReadTransId(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return string.Empty;
+
+        try
+        {
+            using var document = JsonDocument.Parse(text);
+            return document.RootElement.TryGetProperty("transID", out var transId) &&
+                   transId.ValueKind == JsonValueKind.String
+                ? transId.GetString() ?? string.Empty
+                : string.Empty;
+        }
+        catch
+        {
+            return string.Empty;
+        }
+    }
 }

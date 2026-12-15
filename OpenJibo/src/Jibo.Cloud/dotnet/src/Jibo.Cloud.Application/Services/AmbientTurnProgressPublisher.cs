@@ -55,6 +55,11 @@ public sealed class AmbientTurnProgressPublisher(ILogger<AmbientTurnProgressPubl
             if (string.IsNullOrWhiteSpace(transId) || scope.Session is null)
                 return;
 
+            // A follow-up listen is closed by the final reply itself (EOS, LISTEN, SKILL_ACTION), like any
+            // non-search turn; an early EOS from here left the robot's reopened listen streaming.
+            if (scope.Session.TurnState.IsFollowUpListen)
+                return;
+
             var alreadySentPrelude = string.Equals(
                 scope.Session.Metadata.TryGetValue(
                     SearchThinkingPreludeFactory.PreludeMetadataKey,

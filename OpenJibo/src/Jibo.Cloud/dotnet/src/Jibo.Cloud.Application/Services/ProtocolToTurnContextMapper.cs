@@ -81,6 +81,7 @@ public sealed class ProtocolToTurnContextMapper
             attributes[SkillListenOwnership.LastContextSkillIdKey] = lastContextSkillIdText;
 
         attributes["listenHotphrase"] = turnState.ListenHotphrase;
+        attributes["followUpListen"] = turnState.IsFollowUpListen;
 
         if (turnState.ListenRules.Count > 0) attributes["listenRules"] = turnState.ListenRules;
 
