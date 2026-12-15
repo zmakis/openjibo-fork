@@ -237,21 +237,35 @@ public sealed class WhisperServerBufferedAudioSttStrategy(
     private async Task<string> PostInferenceToAsync(string baseUrl, string wavPath, string? languageOverride,
         CancellationToken cancellationToken)
     {
-        var endpoint = $"{baseUrl}/inference";
+        // A URL ending in /audio/transcriptions is an OpenAI-compatible server (e.g. faster-whisper);
+        // anything else is a whisper.cpp whisper-server base URL.
+        var openAiStyle = baseUrl.Contains("/audio/transcriptions", StringComparison.OrdinalIgnoreCase);
+        var endpoint = openAiStyle ? baseUrl : $"{baseUrl}/inference";
         await using var fileStream = File.OpenRead(wavPath);
         using var content = new MultipartFormDataContent();
         var fileContent = new StreamContent(fileStream);
         fileContent.Headers.ContentType = new MediaTypeHeaderValue("audio/wav");
         content.Add(fileContent, "file", Path.GetFileName(wavPath));
         content.Add(new StringContent("0.0"), "temperature");
-        content.Add(new StringContent("0.2"), "temperature_inc");
         // verbose_json also reports the detected language, used for the auto-detect fallback.
         content.Add(new StringContent(IsAutoLanguage ? "verbose_json" : "json"), "response_format");
-        content.Add(new StringContent(languageOverride ?? _options.WhisperLanguage), "language");
-        if (_options.WhisperTranslate)
-            content.Add(new StringContent("true"), "translate");
-        if (_options.WhisperAudioContext > 0)
-            content.Add(new StringContent(_options.WhisperAudioContext.ToString()), "audio_ctx");
+        var language = languageOverride ?? _options.WhisperLanguage;
+        if (openAiStyle)
+        {
+            content.Add(new StringContent("whisper-1"), "model");
+            if (!string.Equals(language?.Trim(), "auto", StringComparison.OrdinalIgnoreCase) &&
+                !string.IsNullOrWhiteSpace(language))
+                content.Add(new StringContent(language), "language");
+        }
+        else
+        {
+            content.Add(new StringContent("0.2"), "temperature_inc");
+            content.Add(new StringContent(language), "language");
+            if (_options.WhisperTranslate)
+                content.Add(new StringContent("true"), "translate");
+            if (_options.WhisperAudioContext > 0)
+                content.Add(new StringContent(_options.WhisperAudioContext.ToString()), "audio_ctx");
+        }
 
         using var response = await httpClient.PostAsync(endpoint, content, cancellationToken);
         var body = await response.Content.ReadAsStringAsync(cancellationToken);
