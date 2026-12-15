@@ -4,12 +4,13 @@ namespace Jibo.Cloud.Application.Services;
 
 public sealed class DemoConversationBroker(JiboInteractionService interactionService) : IConversationBroker
 {
-    private readonly TimeSpan _followUpTimeout = TimeSpan.FromSeconds(6);
-
     public async Task<ResponsePlan> HandleTurnAsync(TurnContext turn, CancellationToken cancellationToken = default)
     {
         var decision = await interactionService.BuildDecisionAsync(turn, cancellationToken);
-        var keepMicOpen = ShouldKeepMicOpen(decision.IntentName);
+        var followUpTimeout = FollowUpListening.Window;
+        var keepMicOpen = FollowUpListening.IsEnabled() &&
+                          !string.IsNullOrWhiteSpace(decision.ReplyText) &&
+                          ShouldKeepMicOpen(decision.IntentName);
 
         var plan = new ResponsePlan
         {
@@ -33,7 +34,7 @@ public sealed class DemoConversationBroker(JiboInteractionService interactionSer
                 ? new FollowUpPolicy
                 {
                     KeepMicOpen = true,
-                    Timeout = _followUpTimeout,
+                    Timeout = followUpTimeout,
                     ExpectedTopic = "conversation"
                 }
                 : FollowUpPolicy.None,
@@ -52,7 +53,7 @@ public sealed class DemoConversationBroker(JiboInteractionService interactionSer
             plan.Actions.Add(new ListenAction
             {
                 Sequence = 1,
-                Timeout = _followUpTimeout,
+                Timeout = followUpTimeout,
                 Mode = "follow-up"
             });
 
@@ -68,7 +69,7 @@ public sealed class DemoConversationBroker(JiboInteractionService interactionSer
         return plan;
     }
 
-    private static bool ShouldKeepMicOpen(string? intentName)
+    internal static bool ShouldKeepMicOpen(string? intentName)
     {
         return intentName switch
         {
@@ -114,6 +115,11 @@ public sealed class DemoConversationBroker(JiboInteractionService interactionSer
             "photobooth" => false,
             "news" => false,
             "trigger_ignored" => false,
+            "jibo_tv" => false,
+            "tv_ignored" => false,
+            "harmony_activity" => false,
+            "greek_news" => false,
+            "house_report" => false,
             "skill_listen" => false,
             "prompt_echo" => false,
             "robot_knock_knock_reply" => false,

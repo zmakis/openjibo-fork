@@ -169,7 +169,8 @@ internal static class JiboSettingsPage
             ["faces"] = Env("OPENJIBO_FACES_URL") is not null,
             ["camera"] = Env("OPENJIBO_JIBO_CAMERA_URL") is not null,
             ["photoModel"] = Env("OPENJIBO_VISION_MODEL"),
-            ["morningHello"] = Environment.GetEnvironmentVariable("OPENJIBO_MORNING_HELLO")?.Trim().ToLowerInvariant() is not ("false" or "off")
+            ["morningHello"] = Environment.GetEnvironmentVariable("OPENJIBO_MORNING_HELLO")?.Trim().ToLowerInvariant() is not ("false" or "off"),
+            ["followUpListen"] = Jibo.Cloud.Application.Services.FollowUpListening.IsEnabled()
         };
     }
 
@@ -423,6 +424,7 @@ internal static class JiboSettingsPage
                 h += '<div class="rrow"><span>Face memory</span>' + pill(v.faces) + '</div>';
                 h += '<div class="rrow"><span>Live camera</span>' + pill(v.camera) + '</div>';
                 h += '<div class="rrow"><span>Morning hello</span>' + pill(v.morningHello) + '</div>';
+                h += '<div class="rrow"><span>Follow-up listening</span>' + pill(v.followUpListen) + '</div>';
                 if (v.photoModel) h += row('Photo model', v.photoModel);
                 return panel('Server', h);
               }

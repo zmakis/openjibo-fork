@@ -1425,7 +1425,8 @@ public sealed class WebSocketTurnFinalizationService(
                 return noInputReplies;
             }
 
-            if (!TryGetUsableTranscript(finalizedTurn, out var usableTranscript))
+            if (!TryGetUsableTranscript(finalizedTurn, out var usableTranscript) ||
+                IsFollowUpSelfEcho(session, finalizedTurn))
                 finalizedTurn = new TurnContext
                 {
                     TurnId = finalizedTurn.TurnId,
@@ -2032,6 +2033,8 @@ public sealed class WebSocketTurnFinalizationService(
                 }
             }
 
+            session.Metadata[FollowUpListening.LastReplyMetadataKey] = string.Join(" ",
+                plan.Actions.OfType<SpeakAction>().OrderBy(action => action.Sequence).Select(action => action.Text));
             session.FollowUpExpiresUtc = plan.FollowUp.KeepMicOpen
                 ? DateTimeOffset.UtcNow.Add(plan.FollowUp.Timeout)
                 : null;
@@ -2880,6 +2883,14 @@ public sealed class WebSocketTurnFinalizationService(
         {
             return false;
         }
+    }
+
+    // The reopened follow-up mic can hear the tail of Jibo's own reply; that is not a new turn.
+    private static bool IsFollowUpSelfEcho(CloudSession session, TurnContext turn)
+    {
+        if (turn.InputMode != TurnInputMode.FollowUp && !session.FollowUpOpen) return false;
+        return session.Metadata.TryGetValue(FollowUpListening.LastReplyMetadataKey, out var reply) &&
+               FollowUpListening.IsEchoOfReply(turn.NormalizedTranscript ?? turn.RawTranscript, reply?.ToString());
     }
 
     private static bool TryGetUsableTranscript(TurnContext turn, out string transcript)
