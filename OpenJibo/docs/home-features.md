@@ -67,6 +67,15 @@ the brain. Everything is opt-in or has a switch in `.env`. See `.env.example` fo
 - Set `OPENJIBO_HA_URL` (e.g. `http://<ha-ip>:8123`) and `OPENJIBO_HA_TOKEN` (a long-lived access
   token from your Home Assistant profile) in `.env`. Without them the phrases go to the AI as usual.
 
+## Lights and thermostat (Home Assistant Assist)
+- "Hey Jibo, turn off the office light", "turn on the kitchen lights", "set the thermostat to 21":
+  when this Jibo has no linked Home Assistant companion app, the sentence goes to Home Assistant's own
+  built-in Assist (`/api/conversation/process`) with the house report's URL/token, and Jibo speaks
+  Assist's reply ("Turned off the light"). Only sentences already recognised as light/thermostat commands.
+- The lights must be exposed to Assist (Settings → Voice assistants → Expose). Optional
+  `OPENJIBO_HA_JIBO_AREA=Office` makes "turn off the lights" mean Jibo's room. `OPENJIBO_HA_ASSIST=false`
+  turns it off. Log lines: `HA Assist: "..." -> action_done`.
+
 ## Harmony activities (Home Assistant)
 - "Hey Jibo, turn on Rogers TV" (also *start*, *put on*, *switch to*, *watch*, *listen to*): Jibo sets the
   Harmony hub's activity selector in Home Assistant to that activity and says "Starting Rogers TV."
