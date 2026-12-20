@@ -394,7 +394,7 @@ public sealed class WebSocketTurnFinalizationService(
                     ignoreLateAudio,
                     ignoreAudioWithoutListen);
                 // Always on: a listen left streaming on a finished turn blocks the next "Hey Jibo", follow-up or not.
-                return ignoreAudioWithoutListen && !ignoreLateAudio
+                return ignoreAudioWithoutListen
                     ? CloseStaleListenStream(session)
                     : [];
             }

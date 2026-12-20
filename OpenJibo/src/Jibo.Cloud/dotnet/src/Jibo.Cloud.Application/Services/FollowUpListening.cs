@@ -22,7 +22,7 @@ public static partial class FollowUpListening
     /// Safety net (runs whether follow-up is on or off): a listen that keeps streaming on a finished transID
     /// this long is closed with EOS, so the robot's mic is free for the next "Hey Jibo".
     /// </summary>
-    public static readonly TimeSpan StaleStreamLimit = TimeSpan.FromSeconds(3);
+    public static readonly TimeSpan StaleStreamLimit = TimeSpan.FromMilliseconds(1500);
 
     // The robot reopens its mic after speaking the answer, so allow for the speech plus the pause.
     private static readonly TimeSpan PromptListenWindow = TimeSpan.FromSeconds(45);
