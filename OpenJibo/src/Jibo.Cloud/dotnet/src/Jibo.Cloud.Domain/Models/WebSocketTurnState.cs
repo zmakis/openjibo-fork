@@ -50,6 +50,7 @@ public sealed class WebSocketTurnState
     /// <summary>First time audio was dropped on this finished transID (safety net for a listen left open).</summary>
     public DateTimeOffset? StaleStreamSinceUtc { get; set; }
     public string? StaleStreamClosedTransId { get; set; }
+    public DateTimeOffset? StaleStreamLastFrameUtc { get; set; }
 
     public bool IsFinalizing => Volatile.Read(ref _finalizationInProgress) != 0;
 

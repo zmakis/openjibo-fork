@@ -18,8 +18,11 @@ public static partial class FollowUpListening
     /// <summary>Follow-up speech gets a longer pause allowance than a hotphrase command ("how about ... Germany").</summary>
     public static readonly TimeSpan SilenceWindow = TimeSpan.FromMilliseconds(1200);
 
-    /// <summary>Safety net: a listen that keeps streaming on a finished transID this long is closed.</summary>
-    public static readonly TimeSpan StaleStreamLimit = TimeSpan.FromSeconds(10);
+    /// <summary>
+    /// Safety net (runs whether follow-up is on or off): a listen that keeps streaming on a finished transID
+    /// this long is closed with EOS, so the robot's mic is free for the next "Hey Jibo".
+    /// </summary>
+    public static readonly TimeSpan StaleStreamLimit = TimeSpan.FromSeconds(3);
 
     // The robot reopens its mic after speaking the answer, so allow for the speech plus the pause.
     private static readonly TimeSpan PromptListenWindow = TimeSpan.FromSeconds(45);

@@ -393,7 +393,8 @@ public sealed class WebSocketTurnFinalizationService(
                     turnState.TransId,
                     ignoreLateAudio,
                     ignoreAudioWithoutListen);
-                return ignoreAudioWithoutListen && !ignoreLateAudio && FollowUpListening.IsEnabled()
+                // Always on: a listen left streaming on a finished turn blocks the next "Hey Jibo", follow-up or not.
+                return ignoreAudioWithoutListen && !ignoreLateAudio
                     ? CloseStaleListenStream(session)
                     : [];
             }
@@ -1300,6 +1301,7 @@ public sealed class WebSocketTurnFinalizationService(
         turnState.IsFollowUpListen = false;
         turnState.StaleStreamSinceUtc = null;
         turnState.StaleStreamClosedTransId = null;
+        turnState.StaleStreamLastFrameUtc = null;
     }
 
     private bool ShouldFireAndForgetHomeAssistantCommand(TurnContext turn, string intentName)
@@ -4192,14 +4194,21 @@ public sealed class WebSocketTurnFinalizationService(
             : ResponsePlanToSocketMessagesMapper.MapFallback(transId, turnState.ListenRules);
     }
 
+    private static readonly TimeSpan StaleStreamFrameGap = TimeSpan.FromSeconds(2);
+
     /// <summary>
     /// Safety net: the robot keeps streaming audio on a transID we already finished, so its listen is still open
-    /// and a fresh "Hey Jibo" cannot start. After a while send one EOS for that transID and log it once.
+    /// and a fresh "Hey Jibo" cannot start. After an unbroken stream of StaleStreamLimit, send one EOS for that
+    /// transID and log it once. Runs whether follow-up listening is on or off.
     /// </summary>
     private IReadOnlyList<WebSocketReply> CloseStaleListenStream(CloudSession session)
     {
         var turnState = session.TurnState;
         var now = DateTimeOffset.UtcNow;
+        // Only an unbroken stream counts as stuck: a gap means stray frames, so start counting again.
+        if (turnState.StaleStreamLastFrameUtc is { } last && now - last > StaleStreamFrameGap)
+            turnState.StaleStreamSinceUtc = null;
+        turnState.StaleStreamLastFrameUtc = now;
         turnState.StaleStreamSinceUtc ??= now;
         if (string.IsNullOrWhiteSpace(turnState.TransId) ||
             now - turnState.StaleStreamSinceUtc.Value < FollowUpListening.StaleStreamLimit ||

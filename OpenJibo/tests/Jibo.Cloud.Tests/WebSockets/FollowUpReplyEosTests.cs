@@ -72,7 +72,7 @@ public sealed class FollowUpReplyEosTests : IDisposable
     }
 
     [Fact]
-    public async Task ListenLeftStreamingOnAFinishedTurn_IsClosedWithOneEos_AfterTenSeconds()
+    public async Task ListenLeftStreamingOnAFinishedTurn_IsClosedWithOneEos_AfterTheLimit()
     {
         Assert.Empty(await SendAsync(FollowUpListen));
         Assert.NotEmpty(await SendAsync(AsrMessage("how about germany")));
@@ -81,7 +81,7 @@ public sealed class FollowUpReplyEosTests : IDisposable
         Assert.Empty(await SendBinaryAsync());
 
         var session = Assert.IsType<CloudSession>(_store.FindSessionByToken(Token));
-        session.TurnState.StaleStreamSinceUtc = DateTimeOffset.UtcNow - TimeSpan.FromSeconds(11);
+        session.TurnState.StaleStreamSinceUtc = DateTimeOffset.UtcNow - FollowUpListening.StaleStreamLimit - TimeSpan.FromSeconds(1);
         var closing = await SendBinaryAsync();
         var eos = Assert.Single(closing);
         using var doc = JsonDocument.Parse(eos.Text!);
@@ -89,6 +89,43 @@ public sealed class FollowUpReplyEosTests : IDisposable
         Assert.Equal("follow-1", doc.RootElement.GetProperty("transID").GetString());
 
         // Logged and sent once only.
+        Assert.Empty(await SendBinaryAsync());
+    }
+
+    [Fact]
+    public async Task StuckListen_IsClosedAlsoWithFollowUpOff()
+    {
+        Environment.SetEnvironmentVariable("OPENJIBO_FOLLOW_UP_LISTEN", "false");
+        Assert.Empty(await SendAsync(
+            """{"type":"LISTEN","transID":"hey-1","data":{"hotphrase":true,"rules":["launch","globals/global_commands_launch"]}}"""));
+        Assert.NotEmpty(await SendAsync(JsonSerializer.Serialize(new
+        {
+            type = "CLIENT_ASR", transID = "hey-1", data = new { text = "what is the capital of france" }
+        })));
+
+        // Trailing frames right after the answer are dropped quietly.
+        Assert.Empty(await SendBinaryAsync());
+
+        var session = Assert.IsType<CloudSession>(_store.FindSessionByToken(Token));
+        session.TurnState.StaleStreamSinceUtc = DateTimeOffset.UtcNow - FollowUpListening.StaleStreamLimit - TimeSpan.FromSeconds(1);
+        var eos = Assert.Single(await SendBinaryAsync());
+        using var doc = JsonDocument.Parse(eos.Text!);
+        Assert.Equal("EOS", doc.RootElement.GetProperty("type").GetString());
+        Assert.Equal("hey-1", doc.RootElement.GetProperty("transID").GetString());
+        Assert.Empty(await SendBinaryAsync());
+    }
+
+    [Fact]
+    public async Task StrayFramesWithAGap_DoNotCountAsAStuckListen()
+    {
+        Assert.Empty(await SendAsync(FollowUpListen));
+        Assert.NotEmpty(await SendAsync(AsrMessage("how about germany")));
+        Assert.Empty(await SendBinaryAsync());
+
+        // A stray frame long ago, then silence: the next frame starts a fresh count, no EOS.
+        var session = Assert.IsType<CloudSession>(_store.FindSessionByToken(Token));
+        session.TurnState.StaleStreamSinceUtc = DateTimeOffset.UtcNow - TimeSpan.FromSeconds(30);
+        session.TurnState.StaleStreamLastFrameUtc = DateTimeOffset.UtcNow - TimeSpan.FromSeconds(25);
         Assert.Empty(await SendBinaryAsync());
     }
 
